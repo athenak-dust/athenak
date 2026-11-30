@@ -1,0 +1,1569 @@
+//========================================================================================
+// AthenaXXX astrophysical plasma code
+// Copyright(C) 2020 James M. Stone <jmstone@ias.edu> and the Athena code team
+// Licensed under the 3-clause BSD License (the "LICENSE")
+//========================================================================================
+//! \file dust_cloud3d.cpp
+//! \brief Refinable clouds on a 3-D mesh.  The 2-D paths
+//! are not touched; in 3-D these replace them:
+//!  - BuildLeafTraversal3D: the block geometry of LeafTraversal3D (dust_leaf3d.hpp);
+//!  - SplitCloudsP1Device3D: the moving P1 split, the 2-D rules along each of three directions;
+//!  - CloudPredictor3D / CloudAdvance3D: the two production PC2 cloud kernels (linear gather);
+//!  - DepositCloudDensity3D: dust density and momentum on the leaves (diagnostics).
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "athena.hpp"
+#if MPI_PARALLEL_ENABLED
+#include <mpi.h>
+#endif
+#include "globals.hpp"
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "mesh/meshblock.hpp"
+#include "mesh/meshblock_pack.hpp"
+#include "mesh/nghbr_index.hpp"
+#include "particles/particles.hpp"
+#include "particles/particle_counts.hpp"
+#include "hydro/hydro.hpp"
+#include "dust.hpp"
+#include "dust_split_velocity.hpp"
+
+namespace dust {
+
+namespace {
+
+
+struct DPiece3 {Real off; Real frac; int lobe;};
+
+// pieces of a cloud along one direction (as P1Pieces in dust_cloud_device.cpp)
+KOKKOS_INLINE_FUNCTION
+int P1Pieces3(const int lobe_old, const bool sep_lo, const bool sep_hi, DPiece3 out[3]) {
+  int n = 0;
+  const Real total = 0.5 + 0.25*((lobe_old & 1) ? 1 : 0) + 0.25*((lobe_old & 2) ? 1 : 0);
+  const bool lo = (lobe_old & 1) && sep_lo, hi = (lobe_old & 2) && sep_hi;
+  const int lobe_new = lobe_old & ~((lo ? 1 : 0) | (hi ? 2 : 0));
+  const Real keep = 0.5 + 0.25*((lobe_new & 1) ? 1 : 0) + 0.25*((lobe_new & 2) ? 1 : 0);
+  out[n].off = 0.0; out[n].frac = keep/total; out[n].lobe = lobe_new; ++n;
+  if (lo) {out[n].off = -1.0; out[n].frac = 0.25/total; out[n].lobe = 0; ++n;}
+  if (hi) {out[n].off = 1.0; out[n].frac = 0.25/total; out[n].lobe = 0; ++n;}
+  return n;
+}
+
+std::uint64_t Mix64(std::uint64_t x) {
+  x += UINT64_C(0x9e3779b97f4a7c15);
+  x = (x ^ (x >> 30))*UINT64_C(0xbf58476d1ce4e5b9);
+  x = (x ^ (x >> 27))*UINT64_C(0x94d049bb133111eb);
+  return x ^ (x >> 31);
+}
+double Uniform01(const std::uint64_t key) {
+  return static_cast<double>(Mix64(key) >> 11)*(1.0/9007199254740992.0);
+}
+
+
+// The PC2 cloud advance's dimension-dependent steps (CloudAdvanceT): the midpoint position xh and the
+// position xg at which the gas is gathered and the impulse deposited, the implicit-midpoint kick
+// (shearing-box Coriolis terms, vertical gravity, the azimuthal boost of the 2-D r-z box) and the
+// drift.  Each is the expression of the former kernel of its dimension (CPU bitwise).
+template <class LTT> struct CloudPC2Push;
+template <>
+struct CloudPC2Push<LeafTraversal> {   // 2-D r-z: azimuth = IPVZ, no y drift, no vertical gravity
+  KOKKOS_INLINE_FUNCTION
+  static void Midpoint(const Real x0[3], const Real v0[3], const Real dt, const bool,
+                       const Real, const Real, Real xh[3], Real xg[3]) {
+    xh[0] = x0[0] + 0.5*dt*v0[0];
+    xh[1] = x0[1] + 0.5*dt*v0[1];
+    xh[2] = x0[2];
+    xg[0] = xh[0]; xg[1] = xh[1]; xg[2] = xh[2];
+  }
+  KOKKOS_INLINE_FUNCTION
+  static void Kick(const Real h, const Real aa, Real r[3], const Real xh[3], const bool is_sbox,
+                   const bool, const Real qshear, const Real omega0, const Real aphi, Real vh[3]) {
+    (void)xh;
+    if (is_sbox) {
+      const Real cxz = 2.0*h*omega0;
+      const Real czx = h*(2.0-qshear)*omega0;
+      const Real det = aa*aa + cxz*czx;
+      if (aphi != 0.0) r[2] += h*aphi;
+      vh[0] = (aa*r[0] + cxz*r[2])/det;
+      vh[2] = (aa*r[2] - czx*r[0])/det;
+      vh[1] = r[1]/aa;
+    } else {
+      vh[0] = r[0]/aa;
+      vh[1] = r[1]/aa;
+      vh[2] = r[2]/aa;
+    }
+  }
+  template <class PR>
+  KOKKOS_INLINE_FUNCTION
+  static void Drift(const PR &pr, const int p, const Real x0[3], const Real xh[3], const Real vh[3],
+                    const Real dt, const bool, const Real, const Real) {
+    pr(IPX,p) = x0[0] + dt*vh[0];
+    pr(IPY,p) = x0[1] + dt*vh[1];
+    (void)xh;
+  }
+};
+template <>
+struct CloudPC2Push<LeafTraversal3D> {   // 3-D: shearing box x-y, vertical gravity (stratified)
+  KOKKOS_INLINE_FUNCTION
+  static void Midpoint(const Real x0[3], const Real v0[3], const Real dt, const bool is_sbox,
+                       const Real qshear_, const Real omega0_, Real xh[3], Real xg[3]) {
+    xh[0] = x0[0] + 0.5*dt*v0[0];
+    xh[1] = x0[1] + 0.5*dt*(v0[1] - (is_sbox ? qshear_*omega0_*x0[0] : 0.0));
+    xh[2] = x0[2] + 0.5*dt*v0[2];
+    // the gas met at the lab midpoint (xh, yh) sits at yh + q Omega xh dt/2 in the stored
+    // field (IPY1 keeps the lab midpoint)
+    xg[0] = xh[0];
+    xg[1] = xh[1] + (is_sbox ? qshear_*omega0_*xh[0]*0.5*dt : 0.0);
+    xg[2] = xh[2];
+  }
+  KOKKOS_INLINE_FUNCTION
+  static void Kick(const Real h, const Real aa, Real r[3], const Real xh[3], const bool is_sbox,
+                   const bool is_strat, const Real qshear_, const Real omega0_, const Real,
+                   Real vh[3]) {
+    if (is_sbox) {
+      const Real cxy = 2.0*h*omega0_;
+      const Real cyx = h*(2.0-qshear_)*omega0_;
+      const Real det = aa*aa + cxy*cyx;
+      vh[0] = (aa*r[0] + cxy*r[1])/det;
+      vh[1] = (aa*r[1] - cyx*r[0])/det;
+      if (is_strat) r[2] -= h*SQR(omega0_)*xh[2];
+      vh[2] = r[2]/aa;
+    } else {
+      vh[0] = r[0]/aa;
+      vh[1] = r[1]/aa;
+      vh[2] = r[2]/aa;
+    }
+  }
+  template <class PR>
+  KOKKOS_INLINE_FUNCTION
+  static void Drift(const PR &pr, const int p, const Real x0[3], const Real xh[3], const Real vh[3],
+                    const Real dt, const bool is_sbox, const Real qshear_, const Real omega0_) {
+    pr(IPX,p) = x0[0] + dt*vh[0];
+    pr(IPY,p) = x0[1] + dt*(vh[1] - (is_sbox ? qshear_*omega0_*xh[0] : 0.0));
+    pr(IPZ,p) = x0[2] + dt*vh[2];
+  }
+};
+
+
+// the P1 split's per-direction rules on either traversal (the 2-D P1Flag / P1Sep /
+// P1Build of dust_cloud_device.cpp and the 3-D ones above, written once; the same tests and
+// the same pieces along each of the kDim directions)
+// is the particle split (or a lobe released) now?  (P1Flag / P1Flag3: one specialization per
+// traversal with the former code, straight-line tests; a loop over the directions made the 3-D
+// count kernel slower on GPUs)
+template <class LTT>
+KOKKOS_INLINE_FUNCTION
+bool P1FlagT(const LTT &t, const int m, const int code, const Real x[3], const Real slack);
+template <>
+KOKKOS_INLINE_FUNCTION
+bool P1FlagT<LeafTraversal>(const LeafTraversal &t, const int m, const int code, const Real xp[3],
+                            const Real slack) {
+  const Real x = xp[0], y = xp[1];
+  const int lev = CloudGeometry::CloudLevel(code);
+  const int l1 = CloudGeometry::CloudLobe1(code);
+  const int l2 = CloudGeometry::CloudLobe2(code);
+  if (l1 == 0 && l2 == 0) return t.CloudInsideFiner(x, y, lev, slack, m);
+  if (lev > 0 && t.CloudInsideFiner(x, y, lev - 1, slack, m)) {
+    const Real h1 = t.CloudHalfWidth1(lev - 1), h2 = t.CloudHalfWidth2(lev - 1);
+    return ((l1 & 1) && t.CloudInsideFiner(x - h1, y, lev - 1, slack, m)) ||
+           ((l1 & 2) && t.CloudInsideFiner(x + h1, y, lev - 1, slack, m)) ||
+           ((l2 & 1) && t.CloudInsideFiner(x, y - h2, lev - 1, slack, m)) ||
+           ((l2 & 2) && t.CloudInsideFiner(x, y + h2, lev - 1, slack, m));
+  }
+  return false;
+}
+template <>
+KOKKOS_INLINE_FUNCTION
+bool P1FlagT<LeafTraversal3D>(const LeafTraversal3D &t, const int m, const int code,
+                              const Real xp[3], const Real slack) {
+  using T = CloudGeometry;
+  const Real x = xp[0], y = xp[1], z = xp[2];
+  const int lev = T::CloudLevel(code);
+  const int l1 = T::CloudLobe1(code), l2 = T::CloudLobe2(code), l3 = T::CloudLobe3(code);
+  if (l1 == 0 && l2 == 0 && l3 == 0) return t.CloudInsideFiner(x, y, z, lev, slack, m);
+  if (lev > 0 && t.CloudInsideFiner(x, y, z, lev - 1, slack, m)) {
+    const Real h1 = t.CloudHalfWidth1(lev - 1), h2 = t.CloudHalfWidth2(lev - 1);
+    const Real h3 = t.CloudHalfWidth3(lev - 1);
+    return ((l1 & 1) && t.CloudInsideFiner(x - h1, y, z, lev - 1, slack, m)) ||
+           ((l1 & 2) && t.CloudInsideFiner(x + h1, y, z, lev - 1, slack, m)) ||
+           ((l2 & 1) && t.CloudInsideFiner(x, y - h2, z, lev - 1, slack, m)) ||
+           ((l2 & 2) && t.CloudInsideFiner(x, y + h2, z, lev - 1, slack, m)) ||
+           ((l3 & 1) && t.CloudInsideFiner(x, y, z - h3, lev - 1, slack, m)) ||
+           ((l3 & 2) && t.CloudInsideFiner(x, y, z + h3, lev - 1, slack, m));
+  }
+  return false;
+}
+// the separation flags: bit 2d (2d + 1) set when the lower (upper) side along direction d lies
+// inside the finer region (P1Sep / P1Sep3, the former code of each traversal)
+template <class LTT>
+KOKKOS_INLINE_FUNCTION
+int P1SepT(const LTT &t, const int m, const int code, const Real x[3], const Real slack);
+template <>
+KOKKOS_INLINE_FUNCTION
+int P1SepT<LeafTraversal>(const LeafTraversal &t, const int m, const int code, const Real xp[3],
+                          const Real slack) {
+  const Real x = xp[0], y = xp[1];
+  const int lev = CloudGeometry::CloudLevel(code);
+  const bool plain = CloudGeometry::CloudLobe1(code) == 0 &&
+                     CloudGeometry::CloudLobe2(code) == 0;
+  const int l = plain ? lev : lev - 1;
+  const Real h1 = t.CloudHalfWidth1(l), h2 = t.CloudHalfWidth2(l);
+  return (t.CloudInsideFiner(x - h1, y, l, slack, m) ? 1 : 0) |
+         (t.CloudInsideFiner(x + h1, y, l, slack, m) ? 2 : 0) |
+         (t.CloudInsideFiner(x, y - h2, l, slack, m) ? 4 : 0) |
+         (t.CloudInsideFiner(x, y + h2, l, slack, m) ? 8 : 0);
+}
+template <>
+KOKKOS_INLINE_FUNCTION
+int P1SepT<LeafTraversal3D>(const LeafTraversal3D &t, const int m, const int code,
+                            const Real xp[3], const Real slack) {
+  using T = CloudGeometry;
+  const Real x = xp[0], y = xp[1], z = xp[2];
+  const int lev = T::CloudLevel(code);
+  const bool plain = T::CloudLobe1(code) == 0 && T::CloudLobe2(code) == 0 &&
+                     T::CloudLobe3(code) == 0;
+  const int l = plain ? lev : lev - 1;
+  const Real h1 = t.CloudHalfWidth1(l), h2 = t.CloudHalfWidth2(l), h3 = t.CloudHalfWidth3(l);
+  return (t.CloudInsideFiner(x - h1, y, z, l, slack, m) ? 1 : 0) |
+         (t.CloudInsideFiner(x + h1, y, z, l, slack, m) ? 2 : 0) |
+         (t.CloudInsideFiner(x, y - h2, z, l, slack, m) ? 4 : 0) |
+         (t.CloudInsideFiner(x, y + h2, z, l, slack, m) ? 8 : 0) |
+         (t.CloudInsideFiner(x, y, z - h3, l, slack, m) ? 16 : 0) |
+         (t.CloudInsideFiner(x, y, z + h3, l, slack, m) ? 32 : 0);
+}
+// the pieces of a flagged particle along each direction from its separation flags (P1Build /
+// P1Build3, the former code of each dimension); 2-D: pc[2] stays a single piece of fraction 1
+// (never multiplied in)
+template <int D>
+KOKKOS_INLINE_FUNCTION
+void P1BuildT(const int code, const int sep, DPiece3 pc[3][3], int n[3], int &clev, bool &parent);
+template <>
+KOKKOS_INLINE_FUNCTION
+void P1BuildT<2>(const int code, const int sep, DPiece3 pc[3][3], int n[3], int &clev,
+                 bool &parent) {
+  const int lev = CloudGeometry::CloudLevel(code);
+  const int l1 = CloudGeometry::CloudLobe1(code);
+  const int l2 = CloudGeometry::CloudLobe2(code);
+  const bool plain = (l1 == 0 && l2 == 0);
+  n[0] = P1Pieces3(plain ? 3 : l1, (sep & 1) != 0, (sep & 2) != 0, pc[0]);
+  n[1] = P1Pieces3(plain ? 3 : l2, (sep & 4) != 0, (sep & 8) != 0, pc[1]);
+  n[2] = 1; pc[2][0].off = 0.0; pc[2][0].frac = 1.0; pc[2][0].lobe = 0;
+  clev = plain ? lev + 1 : lev;
+  parent = plain;
+}
+template <>
+KOKKOS_INLINE_FUNCTION
+void P1BuildT<3>(const int code, const int sep, DPiece3 pc[3][3], int n[3], int &clev,
+                 bool &parent) {
+  using T = CloudGeometry;
+  const int lev = T::CloudLevel(code);
+  const int l1 = T::CloudLobe1(code), l2 = T::CloudLobe2(code), l3 = T::CloudLobe3(code);
+  const bool plain = (l1 == 0 && l2 == 0 && l3 == 0);
+  n[0] = P1Pieces3(plain ? 3 : l1, (sep & 1) != 0, (sep & 2) != 0, pc[0]);
+  n[1] = P1Pieces3(plain ? 3 : l2, (sep & 4) != 0, (sep & 8) != 0, pc[1]);
+  n[2] = P1Pieces3(plain ? 3 : l3, (sep & 16) != 0, (sep & 32) != 0, pc[2]);
+  clev = plain ? lev + 1 : lev;
+  parent = plain;
+}
+// a piece's position into the domain; returns 1 if a physical x3 face mirrored it (3-D only)
+template <class LTT>
+KOKKOS_INLINE_FUNCTION
+int WrapPieceT(const LTT &lt, Real c[3]);
+template <>
+KOKKOS_INLINE_FUNCTION
+int WrapPieceT<LeafTraversal>(const LeafTraversal &lt, Real c[3]) {
+  c[0] = CloudGeometry::WrapPosition(c[0], lt.x1min, lt.x1max);
+  c[1] = CloudGeometry::WrapPosition(c[1], lt.x2min, lt.x2max);
+  return 0;
+}
+template <>
+KOKKOS_INLINE_FUNCTION
+int WrapPieceT<LeafTraversal3D>(const LeafTraversal3D &lt, Real c[3]) {
+  return lt.WrapPos(c[0], c[1], c[2]);
+}
+// the block slot (local or halo) that holds a new cloud, searched from the block m of its parent
+// (-1: none found), and the MeshBlock it takes (NewCloudSlot3 / NewCloudBlock3, the rule of
+// NewCloudBlock in 2-D)
+template <class LTT>
+KOKKOS_INLINE_FUNCTION
+int NewCloudSlotT(const LTT &lt, const Real c[3], const int m) {
+  using A = LeafApi<LTT>;
+  const int leaf = A::Owner(lt, c, m);
+  return (leaf < 0) ? -1 : A::Slot(lt, leaf);
+}
+template <class LTT>
+KOKKOS_INLINE_FUNCTION
+int NewCloudBlockT(const LTT &lt, const int slot, const int m) {
+  return (slot >= 0 && slot < lt.nmb) ? slot : m;
+}
+
+}  // namespace
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::CheckClouds3D
+//! \brief The options that 3-D refinable clouds do not support.
+
+void DustGasDrag::CheckClouds3D() {
+  if (!pmy_pack->pmesh->three_d || smr_transfer_mode != DustSMRTransfer::refinable_cloud) return;
+  std::vector<std::string> bad;
+  if (drag_solver != DustDragSolver::local && drag_solver != DustDragSolver::dc1 &&
+      drag_solver != DustDragSolver::dc2) {
+    bad.push_back("drag_solver other than local, dc1 or dc2");
+  }
+  // R: the device solve (ResampleClouds3D)
+  if (cloud_resample && !cloud_resample_device) {
+    bad.push_back("resampling other than the device solve (no host solve)");
+  }
+  // (physical x3 faces: the supports fold back at the faces; x3_ghost_deposit = drop
+  // is refused by the constructor)
+  if (pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic &&
+      pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::reflect &&
+      pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::outflow &&
+      pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::user) {
+    // (user faces, e.g. the Li et al. 2018 gas boundaries: the clouds only need the
+    // faces to be non-periodic and <dust>/particle_x3_bc)
+    bad.push_back("x3 faces other than periodic, reflect, outflow or user");
+  }
+  // the execution-order index (cloud_order_interval) and the physical sort
+  // (cloud_sort_interval, off by default in 3-D) have 3-D keys (block, k, j, i)
+  if (!bad.empty()) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "3-D refinable clouds do not support:";
+    for (const auto &b : bad) std::cout << " [" << b << "]";
+    std::cout << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (global_variable::my_rank == 0) {
+    std::cout << "# NOTE (dust): 3-D refinable clouds (PC2 / IMEX; static or adaptive mesh; "
+              << global_variable::nranks << " MPI rank" << (global_variable::nranks > 1 ? "s" : "")
+              << ")" << std::endl;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::BuildLeafTraversal3D
+//! \brief The block geometry of LeafTraversal3D: box, cell size, level and finest-cell box of
+//! every block (from the logical locations, as AthenaK computes mb_size), the distinct adjacent
+//! blocks of every block with the periodic shift that places each next to it (from the 56
+//! neighbor slots), the ring its neighbors certainly hold, and the index of logical
+//! locations; several ranks: the halo slots and the exchange lists (BuildHalo).
+
+void DustGasDrag::BuildLeafTraversal3D() {
+  Mesh *pm = pmy_pack->pmesh;
+  auto &indcs = pm->mb_indcs;
+  const int nmb = pmy_pack->nmb_thispack;
+  const int gids = pmy_pack->gids;
+  auto &mbsize = pmy_pack->pmb->mb_size;
+  auto &nghbr = pmy_pack->pmb->nghbr;
+  const int nslot = pmy_pack->pmb->nnghbr;
+  if (!pm->three_d || nslot != 56) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "3-D leaf traversal: 3-D meshes only (56 neighbor slots)" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  const auto &t = cloud_geometry;
+  // physical x3 faces (no periodic image in x3)
+  const bool zper = pm->mesh_bcs[BoundaryFace::inner_x3] == BoundaryFlag::periodic;
+  // block slots: the blocks of this rank (slot = gid - gids), then
+  // the blocks of other ranks that a cloud of this rank can reach (halo, ascending gid: the
+  // neighbors, and every block within the reach of a block of this rank, HaloReach), then all
+  // other blocks; with the box of cells of each halo block that the clouds can reach (strips)
+  const int ntot = pm->nmb_total;
+  std::vector<int> slot_of(ntot, -1), slot_gid;
+  slot_gid.reserve(ntot);
+  for (int m=0; m<nmb; ++m) {slot_of[gids + m] = m; slot_gid.push_back(gids + m);}
+  std::unordered_map<int, std::array<int, 6>> hrect;
+  {
+    std::vector<int> h;
+    for (int m=0; m<nmb; ++m) {
+      for (int n=0; n<nslot; ++n) {
+        const int g = nghbr.h_view(m, n).gid;
+        if (g >= 0 && slot_of[g] < 0) h.push_back(g);
+      }
+    }
+    if (global_variable::nranks > 1) {
+      const int nl = t.cloud_nlev;
+      if (halo_need_seq_ != pm->GetAMRLoadBalanceUpdateSeq() ||
+          static_cast<int>(halo_need_.size()) != nmb) {
+        halo_need_.assign(nmb, 0);
+        halo_need_seq_ = pm->GetAMRLoadBalanceUpdateSeq();
+      }
+      halo_reach_.assign(nmb, 0);
+      halo_allow_.assign(nmb, 0);
+      for (int m=0; m<nmb; ++m) {
+        const int lev = pm->lloc_eachmb[gids + m].level - pm->root_level;
+        HaloReach(lev, halo_need_[m], halo_reach_[m], halo_allow_[m]);
+      }
+      const int nbr[3] = {pm->nmb_rootx1, pm->nmb_rootx2, pm->nmb_rootx3};
+      const int nxb[3] = {indcs.nx1, indcs.nx2, indcs.nx3};
+      std::int64_t bw[3], nf[3];   // root block width, domain (finest cells)
+      for (int d=0; d<3; ++d) {
+        bw[d] = static_cast<std::int64_t>(nxb[d]) << nl;
+        nf[d] = bw[d]*nbr[d];
+      }
+      auto fb = [&](const int g, std::int64_t b[6]) {
+        const LogicalLocation &ll = pm->lloc_eachmb[g];
+        const int sh = nl - (ll.level - pm->root_level);
+        const std::int64_t lx[3] = {ll.lx1, ll.lx2, ll.lx3};
+        for (int d=0; d<3; ++d) {
+          b[2*d] = lx[d]*nxb[d] << sh;
+          b[2*d + 1] = b[2*d] + (static_cast<std::int64_t>(nxb[d]) << sh);
+        }
+      };
+      std::vector<std::vector<int>> bucket(static_cast<std::size_t>(nbr[0])*nbr[1]*nbr[2]);
+      for (int g=0; g<ntot; ++g) {
+        const LogicalLocation &ll = pm->lloc_eachmb[g];
+        const int lev = ll.level - pm->root_level;
+        bucket[(static_cast<std::size_t>(ll.lx3 >> lev)*nbr[1] + (ll.lx2 >> lev))*nbr[0] +
+               (ll.lx1 >> lev)].push_back(g);
+      }
+      auto overlap = [](std::int64_t a0, std::int64_t a1, std::int64_t c0, std::int64_t c1,
+                        std::int64_t n, const bool per = true) {
+        for (int s=(per ? -1 : 0); s<=(per ? 1 : 0); ++s) {
+          if (a0 + s*n < c1 && c0 < a1 + s*n) return true;
+        }
+        return false;
+      };
+      for (int m=0; m<nmb; ++m) {
+        std::int64_t mb[6];
+        fb(gids + m, mb);
+        const std::int64_t rf = halo_reach_[m];   // finest cells
+        int kk[3], bb[3];
+        for (int d=0; d<3; ++d) {
+          kk[d] = static_cast<int>((rf + bw[d] - 1)/bw[d]);
+          bb[d] = static_cast<int>(mb[2*d]/bw[d]);
+        }
+        for (int dz=-kk[2]; dz<=kk[2]; ++dz) {
+          for (int dy=-kk[1]; dy<=kk[1]; ++dy) {
+            for (int dx=-kk[0]; dx<=kk[0]; ++dx) {
+              const int cx = ((bb[0] + dx) % nbr[0] + nbr[0]) % nbr[0];
+              const int cy = ((bb[1] + dy) % nbr[1] + nbr[1]) % nbr[1];
+              if (!zper && (bb[2] + dz < 0 || bb[2] + dz >= nbr[2])) continue;
+              const int cz = ((bb[2] + dz) % nbr[2] + nbr[2]) % nbr[2];
+              for (const int g : bucket[(static_cast<std::size_t>(cz)*nbr[1] + cy)*nbr[0] + cx]) {
+                if (slot_of[g] >= 0) continue;
+                std::int64_t gb[6];
+                fb(g, gb);
+                bool in = true;
+                for (int d=0; d<3 && in; ++d) {
+                  in = overlap(gb[2*d], gb[2*d + 1], mb[2*d] - rf, mb[2*d + 1] + rf, nf[d],
+                               d < 2 || zper);
+                }
+                if (!in) continue;
+                h.push_back(g);
+                // the part of g within the reach (every periodic image), in g's cells
+                const LogicalLocation &gl = pm->lloc_eachmb[g];
+                const std::int64_t ratio =
+                    static_cast<std::int64_t>(1) << (nl - (gl.level - pm->root_level));
+                std::array<int, 6> c;
+                for (int d=0; d<3; ++d) {
+                  std::int64_t r0 = gb[2*d + 1], r1 = gb[2*d];   // empty
+                  const int sm = (d < 2 || zper) ? 1 : 0;
+                  for (int sft=-sm; sft<=sm; ++sft) {
+                    const std::int64_t a0 = std::max(gb[2*d], mb[2*d] - rf - sft*nf[d]);
+                    const std::int64_t a1 = std::min(gb[2*d + 1], mb[2*d + 1] + rf - sft*nf[d]);
+                    if (a0 < a1) {r0 = std::min(r0, a0); r1 = std::max(r1, a1);}
+                  }
+                  c[2*d] = static_cast<int>((r0 - gb[2*d])/ratio);
+                  c[2*d + 1] = static_cast<int>((r1 - gb[2*d] + ratio - 1)/ratio);
+                }
+                auto it = hrect.find(g);
+                if (it == hrect.end()) {
+                  hrect[g] = c;
+                } else {
+                  for (int d=0; d<3; ++d) {
+                    it->second[2*d] = std::min(it->second[2*d], c[2*d]);
+                    it->second[2*d + 1] = std::max(it->second[2*d + 1], c[2*d + 1]);
+                  }
+                }
+              }
+            }
+          }
+        }
+        // shear-periodic x1.  Across an x1 face the reach lands at a y that moves
+        // with time: every block within the reach of the opposite face whose z range meets the
+        // reach, at any y (cells within the reach in x1 and z, every y)
+        if (shear3d) {
+          for (int side=0; side<2; ++side) {
+            const bool cross = (side == 1) ? (mb[1] + rf > nf[0]) : (mb[0] - rf < 0);
+            if (!cross) continue;
+            for (int g=0; g<ntot; ++g) {
+              if (slot_of[g] >= 0) continue;
+              std::int64_t gb[6];
+              fb(g, gb);
+              const bool nearx = (side == 1) ? (gb[0] < rf) : (gb[1] > nf[0] - rf);
+              if (!nearx || !overlap(gb[4], gb[5], mb[4] - rf, mb[5] + rf, nf[2], zper)) continue;
+              h.push_back(g);
+              const LogicalLocation &gl = pm->lloc_eachmb[g];
+              const std::int64_t ratio =
+                  static_cast<std::int64_t>(1) << (nl - (gl.level - pm->root_level));
+              std::int64_t r0 = gb[5], r1 = gb[4];
+              for (int sft=(zper ? -1 : 0); sft<=(zper ? 1 : 0); ++sft) {
+                const std::int64_t a0 = std::max(gb[4], mb[4] - rf - sft*nf[2]);
+                const std::int64_t a1 = std::min(gb[5], mb[5] + rf - sft*nf[2]);
+                if (a0 < a1) {r0 = std::min(r0, a0); r1 = std::max(r1, a1);}
+              }
+              const std::int64_t x0 = (side == 1) ? gb[0] : std::max(gb[0], nf[0] - rf);
+              const std::int64_t x1 = (side == 1) ? std::min(gb[1], rf) : gb[1];
+              std::array<int, 6> c = {static_cast<int>((x0 - gb[0])/ratio),
+                                      static_cast<int>((x1 - gb[0] + ratio - 1)/ratio),
+                                      0, indcs.nx2,
+                                      static_cast<int>((r0 - gb[4])/ratio),
+                                      static_cast<int>((r1 - gb[4] + ratio - 1)/ratio)};
+              auto it = hrect.find(g);
+              if (it == hrect.end()) {
+                hrect[g] = c;
+              } else {
+                for (int d=0; d<3; ++d) {
+                  it->second[2*d] = std::min(it->second[2*d], c[2*d]);
+                  it->second[2*d + 1] = std::max(it->second[2*d + 1], c[2*d + 1]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    std::sort(h.begin(), h.end());
+    h.erase(std::unique(h.begin(), h.end()), h.end());
+    for (const int g : h) {slot_of[g] = static_cast<int>(slot_gid.size()); slot_gid.push_back(g);}
+  }
+  const int nfld = static_cast<int>(slot_gid.size());
+  halo_.rect.assign(nfld - nmb, {0, indcs.nx1, 0, indcs.nx2, 0, indcs.nx3});
+  {   // the reachable cells of each halo block
+    const int nxb[3] = {indcs.nx1, indcs.nx2, indcs.nx3};
+    for (int b=nmb; b<nfld; ++b) {
+      auto it = hrect.find(slot_gid[b]);
+      if (it == hrect.end()) continue;
+      auto c = it->second;
+      bool ok = true;
+      for (int d=0; d<3; ++d) {
+        c[2*d] = std::max(0, c[2*d]); c[2*d + 1] = std::min(nxb[d], c[2*d + 1]);
+        ok = ok && c[2*d] < c[2*d + 1];
+      }
+      if (ok) halo_.rect[b - nmb] = c;
+    }
+  }
+  for (int g=0; g<ntot; ++g) {
+    if (slot_of[g] < 0) {slot_of[g] = static_cast<int>(slot_gid.size()); slot_gid.push_back(g);}
+  }
+  const int nall = static_cast<int>(slot_gid.size());
+  if (global_variable::nranks == 1 && (nfld != nmb || nall != nmb)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "3-D leaf traversal: one rank but " << nfld - nmb << " halo and " << nall - nfld
+              << " other blocks" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  leaf_slot_gid = slot_gid;
+  {
+    leaf_slot_gid_d = DvceArray1D<int>("dust_slot_gid", nall);
+    leaf_slot_rank_d = DvceArray1D<int>("dust_slot_rank", nall);
+    auto gh = Kokkos::create_mirror_view(leaf_slot_gid_d);
+    auto rh = Kokkos::create_mirror_view(leaf_slot_rank_d);
+    for (int b=0; b<nall; ++b) {gh(b) = slot_gid[b]; rh(b) = pm->rank_eachmb[slot_gid[b]];}
+    Kokkos::deep_copy(leaf_slot_gid_d, gh);
+    Kokkos::deep_copy(leaf_slot_rank_d, rh);
+  }
+  auto &lt = leaf_traversal3d;
+  const auto &ms = pm->mesh_size;
+  lt.nmb = nmb; lt.nfld = nfld; lt.nall = nall; lt.gids = gids;
+  lt.nx1 = indcs.nx1; lt.nx2 = indcs.nx2; lt.nx3 = indcs.nx3;
+  lt.is = indcs.is; lt.js = indcs.js; lt.ks = indcs.ks;
+  lt.ncells1 = indcs.nx1 + 2*indcs.ng; lt.ncells2 = indcs.nx2 + 2*indcs.ng;
+  lt.ncells3 = indcs.nx3 + 2*indcs.ng;
+  lt.x1min = ms.x1min; lt.x1max = ms.x1max; lt.x2min = ms.x2min; lt.x2max = ms.x2max;
+  lt.x3min = ms.x3min; lt.x3max = ms.x3max;
+  lt.lx = lt.x1max - lt.x1min; lt.ly = lt.x2max - lt.x2min; lt.lz = lt.x3max - lt.x3min;
+  lt.ilx = 1.0/lt.lx; lt.ily = 1.0/lt.ly; lt.ilz = 1.0/lt.lz;
+  lt.root_dx1 = t.root_dx1; lt.root_dx2 = t.root_dx2;
+  lt.root_dx3 = lt.lz/static_cast<Real>(pm->mesh_indcs.nx3);
+  lt.iroot_dx1 = 1.0/lt.root_dx1; lt.iroot_dx2 = 1.0/lt.root_dx2; lt.iroot_dx3 = 1.0/lt.root_dx3;
+  lt.nlev = t.cloud_nlev;
+  lt.nfine1 = t.nfine1; lt.nfine2 = t.nfine2; lt.nfine3 = pm->mesh_indcs.nx3 << lt.nlev;
+  lt.fine_dx1 = t.fine_dx1; lt.fine_dx2 = t.fine_dx2;
+  lt.fine_dx3 = lt.root_dx3/static_cast<Real>(1 << lt.nlev);
+  lt.cloud_max_level = t.cloud_max_level;
+  lt.split_everywhere = t.cloud_split_everywhere; lt.split_overlap = t.cloud_split_overlap;
+  if (lt.nlev > LeafTraversal3D::kMaxLev) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "3-D leaf traversal: more than " << LeafTraversal3D::kMaxLev << " levels"
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  for (int l=0; l<=LeafTraversal3D::kMaxLev; ++l) {
+    lt.rdil[l] = (cloud_split_buffer > 0 && l >= 1 && l <= lt.nlev)
+               ? (cloud_split_buffer << (lt.nlev - l + 1)) : 0;
+  }
+  lt.box = DvceArray2D<Real>("dust_leaf3d_box", nall, 9);
+  lt.nnb = DvceArray1D<int>("dust_leaf3d_nnb", std::max(1, nmb));
+  lt.nb = DvceArray2D<int>("dust_leaf3d_nb", std::max(1, nmb), LeafTraversal3D::kMaxNb);
+  lt.nbs = DvceArray3D<int>("dust_leaf3d_nbs", std::max(1, nmb), LeafTraversal3D::kMaxNb, 3);
+  lt.blev = DvceArray1D<int>("dust_leaf3d_blev", nall);
+  lt.fbox = DvceArray2D<int>("dust_leaf3d_fbox", nall, 6);
+  auto box = Kokkos::create_mirror_view(lt.box);
+  auto nnb = Kokkos::create_mirror_view(lt.nnb);
+  auto nb = Kokkos::create_mirror_view(lt.nb);
+  auto nbs = Kokkos::create_mirror_view(lt.nbs);
+  auto blev = Kokkos::create_mirror_view(lt.blev);
+  auto fbox = Kokkos::create_mirror_view(lt.fbox);
+  std::vector<Real> bmax1(nall), bmax2(nall), bmax3(nall);
+  for (int b=0; b<nall; ++b) {
+    const LogicalLocation &ll = pm->lloc_eachmb[slot_gid[b]];
+    const int dl = ll.level - pm->root_level;
+    const std::int32_t n1 = pm->nmb_rootx1 << dl, n2 = pm->nmb_rootx2 << dl;
+    const std::int32_t n3 = pm->nmb_rootx3 << dl;
+    const Real x1a = (ll.lx1 == 0) ? ms.x1min : LeftEdgeX(ll.lx1, n1, ms.x1min, ms.x1max);
+    const Real x1b = (ll.lx1 == n1 - 1) ? ms.x1max : LeftEdgeX(ll.lx1 + 1, n1, ms.x1min, ms.x1max);
+    const Real x2a = (ll.lx2 == 0) ? ms.x2min : LeftEdgeX(ll.lx2, n2, ms.x2min, ms.x2max);
+    const Real x2b = (ll.lx2 == n2 - 1) ? ms.x2max : LeftEdgeX(ll.lx2 + 1, n2, ms.x2min, ms.x2max);
+    const Real x3a = (ll.lx3 == 0) ? ms.x3min : LeftEdgeX(ll.lx3, n3, ms.x3min, ms.x3max);
+    const Real x3b = (ll.lx3 == n3 - 1) ? ms.x3max : LeftEdgeX(ll.lx3 + 1, n3, ms.x3min, ms.x3max);
+    const Real dx1 = (x1b - x1a)/static_cast<Real>(indcs.nx1);
+    const Real dx2 = (x2b - x2a)/static_cast<Real>(indcs.nx2);
+    const Real dx3 = (x3b - x3a)/static_cast<Real>(indcs.nx3);
+    box(b, 0) = x1a; box(b, 1) = x2a; box(b, 2) = x3a;
+    box(b, 3) = dx1; box(b, 4) = dx2; box(b, 5) = dx3;
+    box(b, 6) = 1.0/dx1; box(b, 7) = 1.0/dx2; box(b, 8) = 1.0/dx3;
+    bmax1[b] = x1b; bmax2[b] = x2b; bmax3[b] = x3b;
+    if (b < nmb) {
+      const auto &sz = mbsize.h_view(b);
+      if (sz.x1min != x1a || sz.x2min != x2a || sz.x3min != x3a || sz.dx1 != dx1 ||
+          sz.dx2 != dx2 || sz.dx3 != dx3) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "3-D leaf traversal: the box of block " << gids + b << " from its logical "
+                  << "location differs from mb_size" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    const int ratio = 1 << (lt.nlev - dl);
+    blev(b) = dl;
+    fbox(b, 0) = ll.lx1*indcs.nx1*ratio; fbox(b, 1) = fbox(b, 0) + indcs.nx1*ratio;
+    fbox(b, 2) = ll.lx2*indcs.nx2*ratio; fbox(b, 3) = fbox(b, 2) + indcs.nx2*ratio;
+    fbox(b, 4) = ll.lx3*indcs.nx3*ratio; fbox(b, 5) = fbox(b, 4) + indcs.nx3*ratio;
+    if (dl > lt.nlev ||
+        std::lround((x1a - lt.x1min)/lt.fine_dx1) != fbox(b, 0) ||
+        std::lround((x2a - lt.x2min)/lt.fine_dx2) != fbox(b, 2) ||
+        std::lround((x3a - lt.x3min)/lt.fine_dx3) != fbox(b, 4)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "3-D leaf traversal: block " << slot_gid[b] << " (level " << dl
+                << ") does not fit the finest grid of " << lt.nlev << " levels" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+  // the direction of every neighbor slot
+  int dir[56][3];
+  for (int n=0; n<56; ++n) dir[n][0] = dir[n][1] = dir[n][2] = 0;
+  for (int iz=-1; iz<=1; ++iz) {
+    for (int iy=-1; iy<=1; ++iy) {
+      for (int ix=-1; ix<=1; ++ix) {
+        for (int n2=0; n2<=1; ++n2) {
+          for (int n1=0; n1<=1; ++n1) {
+            // sub-block indices: two for faces, one for edges (NeighborIndex ignores the second,
+            // and a second index of 1 would give another slot), none for corners
+            const int nz = (ix != 0) + (iy != 0) + (iz != 0);
+            if ((nz >= 2 && n2 != 0) || (nz == 3 && n1 != 0)) continue;
+            const int idx = NeighborIndex(ix, iy, iz, n1, n2);
+            if (idx >= 0 && idx < 56) {dir[idx][0] = ix; dir[idx][1] = iy; dir[idx][2] = iz;}
+          }
+        }
+      }
+    }
+  }
+  const Real lens[3] = {lt.lx, lt.ly, lt.lz};
+  for (int m=0; m<nmb; ++m) {
+    int c = 0;
+    for (int n=0; n<nslot; ++n) {
+      const int g = nghbr.h_view(m, n).gid;
+      if (g < 0) continue;
+      const int b = slot_of[g];
+      if (b >= nfld) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "3-D leaf traversal: neighbor " << g << " of block " << gids + m
+                  << " has no halo slot" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      int s[3];
+      const Real bmin_b[3] = {box(b, 0), box(b, 1), box(b, 2)};
+      const Real bmin_m[3] = {box(m, 0), box(m, 1), box(m, 2)};
+      const Real bmax_b[3] = {bmax1[b], bmax2[b], bmax3[b]};
+      const Real bmax_m[3] = {bmax1[m], bmax2[m], bmax3[m]};
+      for (int d=0; d<3; ++d) {
+        // across a face, edge or corner: the gap between the facing sides (0 or a domain length);
+        // along it (id = 0) the neighbor overlaps the block: the image whose center is nearest.
+        // (The minimum-side difference rounds the wrong way when a coarser neighbor spans the
+        // whole domain in that direction: half a domain length.)
+        const int id = dir[n][d];
+        const Real gap = (id > 0) ? bmin_b[d] - bmax_m[d]
+                       : ((id < 0) ? bmax_b[d] - bmin_m[d]
+                                   : 0.5*(bmin_b[d] + bmax_b[d] - bmin_m[d] - bmax_m[d]));
+        s[d] = static_cast<int>(std::lround(gap/lens[d]));
+      }
+      bool seen = (b == m && s[0] == 0 && s[1] == 0 && s[2] == 0);
+      for (int k=0; k<c && !seen; ++k) {
+        seen = (nb(m, k) == b && nbs(m, k, 0) == s[0] && nbs(m, k, 1) == s[1] &&
+                nbs(m, k, 2) == s[2]);
+      }
+      if (seen) continue;
+      if (c >= LeafTraversal3D::kMaxNb) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "3-D leaf traversal: more than " << LeafTraversal3D::kMaxNb
+                  << " distinct neighbors of block " << m << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      nb(m, c) = b; nbs(m, c, 0) = s[0]; nbs(m, c, 1) = s[1]; nbs(m, c, 2) = s[2];
+      ++c;
+    }
+    nnb(m) = c;
+  }
+  // the finest level among each block and its neighbors
+  lt.nbmax = DvceArray1D<int>("dust_leaf3d_nbmax", std::max(1, nmb));
+  auto nbmax = Kokkos::create_mirror_view(lt.nbmax);
+  for (int m=0; m<nmb; ++m) {
+    int mx = blev(m);
+    for (int k=0; k<nnb(m); ++k) mx = std::max(mx, blev(nb(m, k)));
+    nbmax(m) = mx;
+  }
+  // the ring that the neighbors certainly hold, checked cell by cell
+  lt.safe = DvceArray2D<int>("dust_leaf3d_safe", std::max(1, nmb), 3);
+  auto safe = Kokkos::create_mirror_view(lt.safe);
+  int nunsafe = 0;
+  for (int m=0; m<nmb; ++m) {
+    int s1 = 0, s2 = 0, s3 = 0;
+    for (int k=0; k<nnb(m); ++k) {
+      const int b = nb(m, k);
+      const int w1 = fbox(b, 1) - fbox(b, 0), w2 = fbox(b, 3) - fbox(b, 2);
+      const int w3 = fbox(b, 5) - fbox(b, 4);
+      s1 = (k == 0 || w1 < s1) ? w1 : s1;
+      s2 = (k == 0 || w2 < s2) ? w2 : s2;
+      s3 = (k == 0 || w3 < s3) ? w3 : s3;
+    }
+    const int x0 = fbox(m, 0), x1 = fbox(m, 1), y0 = fbox(m, 2), y1 = fbox(m, 3);
+    const int z0 = fbox(m, 4), z1 = fbox(m, 5);
+    bool ok = (s1 > 0 && s2 > 0 && s3 > 0 && (x1 - x0) % s1 == 0 && (y1 - y0) % s2 == 0 &&
+               (z1 - z0) % s3 == 0);
+    for (int cz=z0 - s3; ok && cz<z1 + s3; cz+=s3) {
+      for (int cy=y0 - s2; ok && cy<y1 + s2; cy+=s2) {
+        for (int cx=x0 - s1; ok && cx<x1 + s1; cx+=s1) {
+          if (cx >= x0 && cx < x1 && cy >= y0 && cy < y1 && cz >= z0 && cz < z1) continue;
+          if (!zper && (cz < 0 || cz >= lt.nfine3)) continue;   // (beyond a physical x3 face)
+          bool held = false;
+          for (int k=0; k<nnb(m) && !held; ++k) {
+            const int b = nb(m, k);
+            const int bx0 = fbox(b, 0) - nbs(m, k, 0)*lt.nfine1;
+            const int bx1 = fbox(b, 1) - nbs(m, k, 0)*lt.nfine1;
+            const int by0 = fbox(b, 2) - nbs(m, k, 1)*lt.nfine2;
+            const int by1 = fbox(b, 3) - nbs(m, k, 1)*lt.nfine2;
+            const int bz0 = fbox(b, 4) - nbs(m, k, 2)*lt.nfine3;
+            const int bz1 = fbox(b, 5) - nbs(m, k, 2)*lt.nfine3;
+            held = (bx0 <= cx && cx + s1 <= bx1 && by0 <= cy && cy + s2 <= by1 &&
+                    bz0 <= cz && cz + s3 <= bz1);
+          }
+          ok = held;
+        }
+      }
+    }
+    if (!ok) {s1 = 0; s2 = 0; s3 = 0; ++nunsafe;}
+    safe(m, 0) = s1; safe(m, 1) = s2; safe(m, 2) = s3;
+  }
+  // the index of logical locations (Locate)
+  {
+    std::vector<std::pair<std::int64_t, int>> kv(nall);
+    for (int b=0; b<nall; ++b) {
+      const int sh = lt.nlev - blev(b);
+      kv[b] = {LeafTraversal3D::LocKey(blev(b), fbox(b, 0)/(indcs.nx1 << sh),
+                                       fbox(b, 2)/(indcs.nx2 << sh),
+                                       fbox(b, 4)/(indcs.nx3 << sh)), b};
+    }
+    std::sort(kv.begin(), kv.end());
+    lt.lockey = DvceArray1D<std::int64_t>("dust_leaf3d_lockey", nall);
+    lt.locblk = DvceArray1D<int>("dust_leaf3d_locblk", nall);
+    auto kh = Kokkos::create_mirror_view(lt.lockey);
+    auto bh = Kokkos::create_mirror_view(lt.locblk);
+    for (int k=0; k<nall; ++k) {kh(k) = kv[k].first; bh(k) = kv[k].second;}
+    Kokkos::deep_copy(lt.lockey, kh);
+    Kokkos::deep_copy(lt.locblk, bh);
+    lt.nloc = nall;
+  }
+  Kokkos::deep_copy(lt.box, box);
+  Kokkos::deep_copy(lt.nnb, nnb);
+  Kokkos::deep_copy(lt.nb, nb);
+  Kokkos::deep_copy(lt.nbs, nbs);
+  Kokkos::deep_copy(lt.blev, blev);
+  Kokkos::deep_copy(lt.fbox, fbox);
+  Kokkos::deep_copy(lt.nbmax, nbmax);
+  Kokkos::deep_copy(lt.safe, safe);
+  // the leaf fields written or read on halo blocks hold nfld blocks
+  if (qdep.extent_int(0) < nfld) {
+    Kokkos::realloc(qdep, nfld, qdep.extent(1), qdep.extent(2), qdep.extent(3), qdep.extent(4));
+    Kokkos::deep_copy(qdep, 0.0);
+  }
+  if (dmom.extent_int(0) < nfld) {
+    Kokkos::realloc(dmom, nfld, dmom.extent(1), dmom.extent(2), dmom.extent(3), dmom.extent(4));
+    Kokkos::deep_copy(dmom, 0.0);
+  }
+  BuildHalo(slot_gid);
+  // shear-periodic x1, the data of the shear neighbors (UpdateShear3D): the finest
+  // boxes of all slots, the slots near each x1 face, the reach of each local block (the halo's
+  // on several ranks, the level rule on one)
+  lt.shear = shear3d;
+  lt.x3per = zper;
+  lt.x3bc = zper ? 0 : pmy_pack->ppart->pbval_part->x3bc_dust;
+  shear3d_lists_ok_ = false;
+  shear3d_fbox_.clear(); shear3d_face_[0].clear(); shear3d_face_[1].clear();
+  shear3d_reach_.assign(nmb, 0);
+  if (shear3d) {
+    int rmax = 0;
+    for (int m=0; m<nmb; ++m) {
+      std::int64_t reach = 0, allow = 0;
+      if (global_variable::nranks > 1) {
+        reach = halo_reach_[m];
+      } else {
+        HaloReach(blev(m), 0, reach, allow);
+      }
+      shear3d_reach_[m] = static_cast<int>(reach);
+      rmax = std::max(rmax, shear3d_reach_[m]);
+    }
+    shear3d_fbox_.resize(nall);
+    for (int b=0; b<nall; ++b) {
+      for (int q=0; q<6; ++q) shear3d_fbox_[b][q] = fbox(b, q);
+      if (fbox(b, 0) < rmax + 1) shear3d_face_[0].push_back(b);
+      if (fbox(b, 1) > lt.nfine1 - rmax - 1) shear3d_face_[1].push_back(b);
+    }
+    lt.sreach = DvceArray1D<int>("dust_leaf3d_sreach", std::max(1, nmb));
+    auto rh = Kokkos::create_mirror_view(lt.sreach);
+    for (int m=0; m<nmb; ++m) rh(m) = shear3d_reach_[m];
+    Kokkos::deep_copy(lt.sreach, rh);
+    UpdateShear3D(pm->time);
+  }
+  halo_allow_d_ = DvceArray1D<std::int64_t>("dust_halo_allow", std::max(nmb, 1));
+  if (global_variable::nranks > 1) {
+    auto ah = Kokkos::create_mirror_view(halo_allow_d_);
+    for (int m=0; m<nmb; ++m) ah(m) = halo_allow_[m];
+    Kokkos::deep_copy(halo_allow_d_, ah);
+  }
+  if (global_variable::my_rank == 0) {
+    int mxnb = 0;
+    for (int m=0; m<nmb; ++m) mxnb = std::max(mxnb, nnb(m));
+    std::cout << "# 3-D leaf traversal: " << nmb << " blocks";
+    if (global_variable::nranks > 1) {
+      std::cout << " on rank 0 (" << nfld - nmb << " halo, " << ntot << " in all)";
+    }
+    std::cout << ", levels " << lt.nlev << ", finest grid " << lt.nfine1 << "x" << lt.nfine2
+              << "x" << lt.nfine3 << ", at most " << mxnb << " neighbors"
+              << (nunsafe > 0 ? ", " + std::to_string(nunsafe) + " blocks without a certain ring"
+                              : "") << std::endl;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::WrapParticles3D, ResetBlocks3D
+//! \brief Every position (with its RK register) into the box; then the
+//! block of every cloud from its position on the current mesh (LeafOwner on the 3-D leaves) and,
+//! with check, the sum of its weights over the leaves (largest |sum - 1| in dwmax) and the
+//! particle mass.  Returns how many block ids changed; stops on a particle without a block of
+//! this rank or with weights outside the blocks.
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::UpdateShear3D
+//! \brief Shear-periodic x1.  The shear offset ysh = fmod(q Omega Lx t, Ly) of the
+//! time t of the positions to be traversed (bvals_part.cpp) and, when it changed, the shear
+//! neighbors of every local block: for each side, the blocks that meet the block translated
+//! across that x1 face ((+Lx, -ysh) across the inner face, (-Lx, +ysh) across the outer one)
+//! and widened by its reach, with their periodic shifts in y and z (none in x).  Host lists from
+//! the finest-cell boxes of the slots near the opposite face; a few per block.
+
+void DustGasDrag::UpdateShear3D(const Real time) {
+  if (!shear3d) return;
+  auto &lt = leaf_traversal3d;
+  const Real ysh = std::fmod(qshear*omega0*lt.lx*time, lt.ly);   // as bvals_part.cpp
+  if (shear3d_lists_ok_ && ysh == lt.ysh) return;
+  ++shear3d_updates;
+  const double yf = static_cast<double>(ysh)/static_cast<double>(lt.fine_dx2);
+  // the lists of the unit interval [k, k + 1) of yf: block boxes and
+  // reaches are whole finest cells, so the windows of all yf in it lie in the window of the
+  // interval; the traversal still tests every candidate at the current ysh (Candidates, meets)
+  const double kf = std::floor(yf);
+  lt.ysh = ysh;
+  if (shear3d_lists_ok_ && kf == shear3d_key_) return;
+  ++shear3d_rebuilds;
+  shear3d_key_ = kf;
+  const int nmb = lt.nmb, nf1 = lt.nfine1, nf2 = lt.nfine2, nf3 = lt.nfine3;
+  const auto &fb = shear3d_fbox_;
+  std::vector<std::vector<int>> lst(2*static_cast<std::size_t>(nmb));
+  int kmax = 1;
+  for (int m=0; m<nmb; ++m) {
+    const int R = shear3d_reach_[m];
+    for (int side=0; side<2; ++side) {
+      const int sg = 2*side - 1;   // across the outer face (1): x - Lx, y + ysh
+      const int x0 = std::max(fb[m][0] - sg*nf1 - R, 0), x1 = std::min(fb[m][1] - sg*nf1 + R, nf1);
+      if (x0 >= x1) continue;
+      const double ylo = std::min(sg*kf, sg*(kf + 1.0));
+      const double yhi = std::max(sg*kf, sg*(kf + 1.0));
+      const double y0 = fb[m][2] + ylo - R, y1 = fb[m][3] + yhi + R;
+      const int z0 = fb[m][4] - R, z1 = fb[m][5] + R;
+      auto &l = lst[2*static_cast<std::size_t>(m) + side];
+      for (const int b : shear3d_face_[1 - side]) {
+        if (!(fb[b][0] < x1 && x0 < fb[b][1])) continue;
+        for (int sy=-2; sy<=2; ++sy) {
+          const double by0 = fb[b][2] - static_cast<double>(sy)*nf2;
+          const double by1 = fb[b][3] - static_cast<double>(sy)*nf2;
+          if (!(by0 < y1 && y0 < by1)) continue;
+          for (int sz=(lt.x3per ? -1 : 0); sz<=(lt.x3per ? 1 : 0); ++sz) {
+            const int bz0 = fb[b][4] - sz*nf3, bz1 = fb[b][5] - sz*nf3;
+            if (!(bz0 < z1 && z0 < bz1)) continue;
+            if (b >= lt.nfld) {
+              std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                        << std::endl << "3-D clouds, shear-periodic x1: shear neighbor slot " << b
+                        << " of block " << lt.gids + m << " is beyond the halo" << std::endl;
+              std::exit(EXIT_FAILURE);
+            }
+            l.push_back(LeafTraversal3D::Pack(b, 0, sy, sz));
+          }
+        }
+      }
+      kmax = std::max(kmax, static_cast<int>(l.size()));
+    }
+  }
+  if (lt.nsnb.extent_int(0) != std::max(1, nmb) || lt.snb.extent_int(2) < kmax) {
+    lt.nsnb = DvceArray2D<int>("dust_leaf3d_nsnb", std::max(1, nmb), 2);
+    lt.snb = DvceArray3D<int>("dust_leaf3d_snb", std::max(1, nmb), 2, kmax);
+  }
+  auto nh = Kokkos::create_mirror_view(lt.nsnb);
+  auto sh = Kokkos::create_mirror_view(lt.snb);
+  for (int m=0; m<nmb; ++m) {
+    for (int side=0; side<2; ++side) {
+      const auto &l = lst[2*static_cast<std::size_t>(m) + side];
+      nh(m, side) = static_cast<int>(l.size());
+      for (std::size_t k=0; k<l.size(); ++k) sh(m, side, k) = l[k];
+    }
+  }
+  Kokkos::deep_copy(lt.nsnb, nh);
+  Kokkos::deep_copy(lt.snb, sh);
+  shear3d_lists_ok_ = true;
+}
+
+void DustGasDrag::WrapParticles3D() {
+  particles::Particles *ppar = pmy_pack->ppart;
+  const int npart = ppar->nprtcl_thispack;
+  if (npart == 0) return;
+  auto pr = ppar->prtcl_rdata;
+  const auto &ms = pmy_pack->pmesh->mesh_size;
+  const Real x1a = ms.x1min, x1b = ms.x1max, x2a = ms.x2min, x2b = ms.x2max;
+  const Real x3a = ms.x3min, x3b = ms.x3max;
+  // across a shear-periodic x1 face y moves by n ysh (with its register)
+  const bool sh = leaf_traversal3d.shear;
+  const Real ysh = leaf_traversal3d.ysh, ilx = 1.0/(x1b - x1a);
+  const bool zper = pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] == BoundaryFlag::periodic;
+  Kokkos::parallel_for("dust_wrap3d", Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+  KOKKOS_LAMBDA(const int p) {
+    if (sh) {
+      const Real x = pr(IPX,p), xw = CloudGeometry::WrapPosition(x, x1a, x1b);
+      if (xw != x) {
+        const Real dy = round((x - xw)*ilx)*ysh;
+        pr(IPX,p) = xw; pr(IPX1,p) += xw - x;
+        pr(IPY,p) += dy; pr(IPY1,p) += dy;
+      }
+    }
+    CloudGeometry::WrapParticle(pr, p, x1a, x1b, x2a, x2b);
+    if (!zper) return;   // (physical x3 faces: the particle routing reflects or removes)
+    const Real z = pr(IPZ,p), zw = CloudGeometry::WrapPosition(z, x3a, x3b);
+    if (zw != z) {pr(IPZ,p) = zw; pr(IPZ1,p) += zw - z;}
+  });
+}
+
+//----------------------------------------------------------------------------------------
+//! (the device P1 split, see SplitCloudsP1DeviceT below; formerly SplitCloudsP1Device3D): pieces per
+//! particle, exclusive scan for the slots and tags, one fill kernel; the center piece keeps its
+//! parent's slot and tag.  Returns the number of split / released particles.
+//! cloud_split_budget > 0: the events are taken in particle index order while fewer than the
+//! budget clouds have been created (the scan offset of an event is the number created before
+//! it, so the taken events are a prefix and keep their offsets); the others wait.  With
+//! cloud_split_resample the anchor blocks of the taken events are marked in split_blk.
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::SplitCloudsP1DeviceT
+//! \brief The moving P1 split on the device on either traversal (SplitCloudsP1Device
+//! and SplitCloudsP1Device3D written once: the same flags, pieces (P1FlagT, P1SepT, P1BuildT along
+//! each of the kDim directions), tags, blocks and split-velocity gradient; the mass and the cloud
+//! code in each dimension's own expression).  The split budget and the split blocks' marks
+//! (cloud_split_budget, cloud_split_resample) exist for 3-D clouds only (2-D refuses them).
+
+template <class LTT>
+int DustGasDrag::SplitCloudsP1DeviceT(const LTT &lt_in) {
+  using A = LeafApi<LTT>;
+  constexpr int kD = A::kDim;
+  constexpr bool k3 = (kD == 3);
+  particles::Particles *ppar = pmy_pack->ppart;
+  Mesh *pmesh = pmy_pack->pmesh;
+  const int npart = ppar->nprtcl_thispack;
+  split_last_before = npart;
+  split_last_new = split_last_held = split_last_offrank = split_last_far = 0;
+  split_gid_mark.clear();
+  if (split_blk_mark) {
+    // every slot of the leaf traversal: a piece can land in a halo block (another rank's)
+    const int nslot = std::max(1, lt_in.nall);
+    if (split_blk.extent_int(0) != nslot) {
+      split_blk = DvceArray1D<int>("dust_split_blk", nslot);
+    } else {
+      Kokkos::deep_copy(split_blk, 0);
+    }
+  }
+  if (npart == 0) {SplitVelocityPrepare(0); return 0;}   // (collective with mesh_gradient)
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
+  const int nrdata = ppar->nrdata, nidata = ppar->nidata;
+  const LTT lt = lt_in;
+  const Real slack = cloud_split_slack;
+  const int sh1 = CloudGeometry::kCloudLobeShift1;
+  const int sh2 = CloudGeometry::kCloudLobeShift2;
+  const int sh3 = CloudGeometry::kCloudLobeShift3;
+  int x3bc = 0;   // (3-D: 1 at reflecting physical x3 faces)
+  if constexpr (k3) x3bc = lt_in.x3bc;
+  const int gids = pmy_pack->gids;
+  if (split_np.extent_int(0) < npart) {
+    split_np = DvceArray1D<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                                   "dust_split_np"), npart + npart/4);
+    split_off = DvceArray1D<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                                    "dust_split_off"), npart + npart/4);
+  }
+  auto np = split_np;
+  auto tagoff = split_off;
+  // (the piece bound) the separation flags of every event kept for the range kernel and the fill
+  const bool gbsep = split_gb_fill;
+  if (gbsep && split_sep.extent_int(0) < npart) {
+    split_sep = DvceArray1D<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dust_split_sep"),
+                                 npart + npart/4);
+  }
+  auto sepv = split_sep;
+  int nflag = 0, nparent = 0;
+  Kokkos::parallel_reduce(k3 ? "dust_split3d_count" : "dust_split_count",
+                          Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+  KOKKOS_LAMBDA(const int p, int &sf, int &sp) {
+    const int code = pi(PLEV,p);
+    Real x[3];
+    A::Load(pr, p, x);
+    const int m = lt.Anchor(pi(PGID,p));
+    if (!P1FlagT(lt, m, code, x, slack)) {np(p) = 0; return;}
+    DPiece3 pc[3][3]; int n[3], clev; bool parent;
+    const int sep = P1SepT(lt, m, code, x, slack);
+    P1BuildT<kD>(code, sep, pc, n, clev, parent);
+    np(p) = n[0]*n[1]*n[2];
+    if (gbsep) sepv(p) = sep;
+    sf += 1;
+    if (parent) sp += 1;
+  }, Kokkos::Sum<int>(nflag), Kokkos::Sum<int>(nparent));
+  if (nflag == 0) {SplitVelocityPrepare(0); return 0;}
+  EnsureNextTag();
+  int ntags = 0;
+  long long ntags64 = 0;
+  if (cloud_split_budget > 0) {
+    // 64-bit sum (the clouds asked for may exceed the int range), offsets clamped at the budget
+    const long long budget = cloud_split_budget;
+    Kokkos::parallel_scan("dust_split3d_scan_budget", Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p, long long &upd, const bool final) {
+      if (final) tagoff(p) = static_cast<int>((upd < budget) ? upd : budget);
+      upd += (np(p) > 0) ? np(p) - 1 : 0;
+    }, ntags64);
+    if (ntags64 <= budget) ntags = static_cast<int>(ntags64);
+  } else if (static_cast<long long>(nflag)*(kD == 3 ? 26 : 8) <= static_cast<long long>(INT_MAX) - npart) {
+    // (the int sum, as before: a flagged cloud adds at most 3^d - 1 pieces, so neither the new
+    // clouds nor the particle count can leave the int range; the 64-bit scan below costs more
+    // on GPUs)
+    Kokkos::parallel_scan(k3 ? "dust_split3d_scan" : "dust_split_scan",
+                          Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p, int &upd, const bool final) {
+      if (final) tagoff(p) = upd;
+      upd += (np(p) > 0) ? np(p) - 1 : 0;
+    }, ntags);
+  } else {
+    // (a 64-bit sum: the new clouds and the particle count must stay within the int range)
+    Kokkos::parallel_scan(k3 ? "dust_split3d_scan64" : "dust_split_scan64",
+                          Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p, long long &upd, const bool final) {
+      if (final) tagoff(p) = static_cast<int>(upd);
+      upd += (np(p) > 0) ? np(p) - 1 : 0;
+    }, ntags64);
+    if (ntags64 > static_cast<long long>(INT_MAX)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "the split (P1) on rank " << global_variable::my_rank << " asks for "
+                << ntags64 << " new clouds, beyond the int range of the particle arrays; set "
+                << "<dust>/cloud_split_budget" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    ntags = static_cast<int>(ntags64);
+  }
+  if (cloud_split_budget > 0 && ntags64 > cloud_split_budget) {
+    // (the first event has offset 0 and is always taken; at most 26 clouds above the budget)
+    const int budget = cloud_split_budget;
+    int nf = 0, npar = 0, nt = 0, nh = 0;
+    Kokkos::parallel_reduce("dust_split3d_budget", Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p, int &sf, int &sp, int &st, int &sh) {
+      if (np(p) == 0) return;
+      if (tagoff(p) >= budget) {np(p) = 0; sh += 1; return;}
+      const int code = pi(PLEV,p);
+      using T = CloudGeometry;
+      sf += 1;
+      if (T::CloudLobe1(code) == 0 && T::CloudLobe2(code) == 0 && T::CloudLobe3(code) == 0) sp += 1;
+      // (2-D codes have no x3 lobe: the same test)
+      st += np(p) - 1;
+    }, Kokkos::Sum<int>(nf), Kokkos::Sum<int>(npar), Kokkos::Sum<int>(nt), Kokkos::Sum<int>(nh));
+    nflag = nf; nparent = npar; ntags = nt;
+    split_last_held = nh;
+    cloud_split_held += static_cast<unsigned long long>(nh);
+  }
+  split_last_new = ntags;
+  // (cloud_split_velocity = mesh_gradient) the parents' mean-flow gradients, rows tagoff(p)
+  const bool ai = SplitVelocityPrepare(ntags);
+  auto vg = split_vgrad;
+  const long long nnew64 = static_cast<long long>(npart) + ntags;
+  if (nnew64 > static_cast<long long>(INT_MAX)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "the split (P1) on rank " << global_variable::my_rank << ": " << npart
+              << " clouds and " << ntags << " new ones exceed the int range of the particle "
+              << "arrays; set <dust>/cloud_split_budget" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  const int nnew = static_cast<int>(nnew64);
+  if (ppar->prtcl_rdata.extent_int(1) < nnew) {
+    // (25% headroom, at most the int range)
+    const int ncap = static_cast<int>(std::min(nnew64 + nnew64/4, static_cast<long long>(INT_MAX)));
+    Kokkos::resize(ppar->prtcl_rdata, nrdata, ncap);
+    Kokkos::resize(ppar->prtcl_idata, nidata, ncap);
+  }
+  auto prv = ppar->prtcl_rdata;
+  auto piv = ppar->prtcl_idata;
+  // 64-bit tags, the counter moved on (checked) before the fill
+  const std::uint64_t tag0 = IssueTags(static_cast<std::uint64_t>(ntags));
+  const std::uint64_t tstride = static_cast<std::uint64_t>(global_variable::nranks);
+  const bool mark = split_blk_mark;
+  auto sblk = split_blk;
+  if (ai && split_gb_fill) {
+    // (the piece bound) a separate kernel before the fill: the pieces' offsets of every event from
+    // the count pass's separation flags (the fill uses the same flags), the range factor (range:
+    // G of the row scaled), with the diagnostic the pieces' statistics
+    const int gbmode = split_gb_mode;
+    const Real gbrsmp = split_gb_rsmp;
+    const int gbucol = split_gb_ucol;
+    const bool gbfull = split_gb_full;
+    auto gbc = split_gb_cnt;
+    auto gbm = split_gb_max;
+    auto gbs = split_gb_smp;
+    Kokkos::parallel_for(k3 ? "dust_split3d_gbound" : "dust_split_gbound",
+                         Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p) {
+      if (np(p) < 2) return;
+      const int code = piv(PLEV,p);
+      Real x[3];
+      A::Load(prv, p, x);
+      DPiece3 pc[3][3]; int n[3], clev; bool parent;
+      P1BuildT<kD>(code, sepv(p), pc, n, clev, parent);   // the count pass's flags
+      if (n[0]*n[1]*n[2] < 2) return;
+      Real dk[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+      for (int d=0; d<kD; ++d) {
+        const Real e = A::HalfWidth(lt, clev, d);
+        for (int a=0; a<n[d]; ++a) {
+          dk[d][a] = pc[d][a].off*e + SplitLobeShift(pc[d][a].lobe, e) -
+                     (parent ? 0.0 : SplitLobeShift(A::Lobe(code, d), e));
+        }
+      }
+      SplitGradientBound(vg, tagoff(p), gbmode, gbfull, gbucol, gbrsmp, dk, n, x[0],
+                         x[1], x[2], gbc, gbm, gbs);
+    });
+  }
+  Kokkos::parallel_for(k3 ? "dust_split3d_fill" : "dust_split_fill",
+                       Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+  KOKKOS_LAMBDA(const int p) {
+    if (np(p) == 0) return;
+    if (mark) Kokkos::atomic_fetch_or(&sblk(lt.Anchor(piv(PGID,p))), 1);
+    const int code = piv(PLEV,p);
+    Real x[3];
+    A::Load(prv, p, x);
+    const Real mass = prv(IPM,p);
+    DPiece3 pc[3][3]; int n[3], clev; bool parent;
+    // (with the piece bound the count pass's separation flags, as the range kernel)
+    P1BuildT<kD>(code, gbsep ? sepv(p) : P1SepT(lt, lt.Anchor(piv(PGID,p)), code, x, slack), pc, n,
+                 clev, parent);
+    Real e[3] = {0.0, 0.0, 0.0};
+    for (int d=0; d<kD; ++d) e[d] = A::HalfWidth(lt, clev, d);
+    const int n12 = n[0]*n[1];
+    // the parent's slot is written last, after the appended pieces have copied it
+    for (int k=n12*n[2]-1; k>=0; --k) {
+      const int ia[3] = {k % n[0], (k/n[0]) % n[1], k/n12};
+      const int s = (k == 0) ? p : npart + tagoff(p) + k - 1;
+      Real c[3] = {x[0], x[1], x[2]};
+      for (int d=0; d<kD; ++d) c[d] = x[d] + pc[d][ia[d]].off*e[d];
+      // (3-D: shear-periodic x1, y moves with an x wrap; a physical x3 face: a piece beyond it
+      // is mirrored back with its x3 lobe swapped)
+      const int zmir = WrapPieceT(lt, c);
+      if (k > 0) {
+        for (int q=0; q<nrdata; ++q) prv(q,s) = prv(q,p);
+        for (int q=0; q<nidata; ++q) piv(q,s) = piv(q,p);
+        // the center keeps the tag
+        SetTag(piv, s, tag0 + static_cast<std::uint64_t>(tagoff(p) + k - 1)*tstride);
+      }
+      prv(IPX,s) = c[0]; prv(IPX1,s) = c[0];
+      prv(IPY,s) = c[1]; prv(IPY1,s) = c[1];
+      // (the mass of 2-D and 3-D in their own expressions: mass f1 f2, (mass f1 f2) f3)
+      Real mp = mass*pc[0][ia[0]].frac*pc[1][ia[1]].frac;
+      int code_s = clev | (pc[0][ia[0]].lobe << sh1) | (pc[1][ia[1]].lobe << sh2);
+      if (A::kDim == 3) {
+        prv(IPZ,s) = c[2]; prv(IPZ1,s) = c[2];
+        mp = mp*pc[2][ia[2]].frac;
+        code_s |= (zmir ? LeafTraversal3D::MirrorLobe(pc[2][ia[2]].lobe) : pc[2][ia[2]].lobe) << sh3;
+      }
+      prv(IPM,s) = mp;
+      piv(PLEV,s) = code_s;
+      if (zmir && x3bc == 1) {   // a reflecting face: the velocity mirrored too
+        prv(IPVZ,s) = -prv(IPVZ,s); prv(IPVZ1,s) = -prv(IPVZ1,s);
+      }
+      // mesh_gradient: v += G (piece centroid - parent centroid); a piece mirrored at a reflecting
+      // x3 face gets -(G d)_z, its v_z reversed with the rest (the wall impulse: the pieces'
+      // normal momentum is then not the parent's, as with An)
+      if (ai && n12*n[2] > 1) {
+        Real dd[3] = {0.0, 0.0, 0.0};
+        for (int d=0; d<kD; ++d) {
+          dd[d] = pc[d][ia[d]].off*e[d] + SplitLobeShift(pc[d][ia[d]].lobe, e[d]) -
+                  (parent ? 0.0 : SplitLobeShift(A::Lobe(code, d), e[d]));
+        }
+        SplitAddGradient(prv, s, vg, tagoff(p), dd[0], dd[1], dd[2],
+                         (zmir && x3bc == 1) ? -1.0 : 1.0);
+      }
+      const int am = lt.Anchor(piv(PGID,s));
+      const int slot = NewCloudSlotT(lt, c, am);
+      if (mark && slot >= 0) Kokkos::atomic_fetch_or(&sblk(slot), 2);   // the block it landed in
+      piv(PGID,s) = gids + NewCloudBlockT(lt, slot, am);
+    }
+  });
+  if (mark) {
+    // the marked slots as global ids now (a halo rebuild before the R renumbers the slots)
+    auto bh = Kokkos::create_mirror_view_and_copy(HostMemSpace(), split_blk);
+    const int nmb = pmy_pack->nmb_thispack;
+    for (int b=0; b<bh.extent_int(0); ++b) {
+      if (bh(b) == 0) continue;
+      const int g = (b < nmb) ? gids + b
+                  : ((b < static_cast<int>(leaf_slot_gid.size())) ? leaf_slot_gid[b] : -1);
+      if (g >= 0) {split_gid_mark.push_back(g); split_gid_mark.push_back(bh(b));}
+    }
+  }
+  if (mark && nnew > npart) {
+    // (the log of the R after the split) pieces that landed in a block that is neither their
+    // parent's block nor one of its MeshBlock neighbors (across a shear-periodic x1 face the
+    // neighbors are the unshifted blocks; after a hold by the budget pieces lie further away)
+    auto nbr = pmy_pack->pmb->nghbr.d_view;
+    const int nnb = pmy_pack->pmb->nnghbr, nmb = pmy_pack->nmb_thispack;
+    auto sgid = leaf_slot_gid_d;
+    int nfar = 0;
+    Kokkos::parallel_reduce("dust_split3d_far", Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int p, int &n) {
+      if (np(p) < 2) return;
+      const int am = lt.Anchor(piv(PGID,p));
+      for (int k=1; k<np(p); ++k) {
+        const int s = npart + tagoff(p) + k - 1;
+        Real cs[3];
+        A::Load(prv, s, cs);
+        const int slot = NewCloudSlotT(lt, cs, am);
+        if (slot < 0 || slot == am) continue;
+        const int g = (slot < nmb) ? gids + slot : sgid(slot);
+        bool near = false;
+        for (int q=0; q<nnb && !near; ++q) near = (nbr(am,q).gid == g);
+        if (!near) ++n;
+      }
+    }, Kokkos::Sum<int>(nfar));
+    split_last_far = nfar;
+  }
+  if (cloud_split_budget > 0 && global_variable::nranks > 1 && nnew > npart) {
+    // pieces whose block is on another rank (they keep their parent's block until moved)
+    const int nmb = pmy_pack->nmb_thispack;
+    int noff = 0;
+    Kokkos::parallel_reduce("dust_split3d_offrank", Kokkos::RangePolicy<>(DevExeSpace(), npart, nnew),
+    KOKKOS_LAMBDA(const int s, int &n) {
+      Real cs[3];
+      A::Load(prv, s, cs);
+      const int slot = NewCloudSlotT(lt, cs, lt.Anchor(piv(PGID,s)));
+      if (slot >= nmb) ++n;
+    }, Kokkos::Sum<int>(noff));
+    split_last_offrank = noff;
+  }
+  if (ai) SplitVelocityCheck(npart, nnew);
+  if (ai && split_gb_diag) SplitGradientBoundReport();
+  cloud_split_count += nparent;
+  cloud_lobe_split_count += nflag - nparent;
+  ppar->nprtcl_thispack = nnew;
+  pmesh->nprtcl_thisrank = nnew;
+  pmesh->nprtcl_eachrank[global_variable::my_rank] = nnew;
+  pmesh->nprtcl_total = nnew;
+  return nflag;
+}
+template int DustGasDrag::SplitCloudsP1DeviceT<LeafTraversal>(const LeafTraversal &);
+template int DustGasDrag::SplitCloudsP1DeviceT<LeafTraversal3D>(const LeafTraversal3D &);
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::PackGatherField3D, PackGasGather3D
+//! \brief The 3-D gather field: gas velocity and its central differences in x1, x2, x3 of every
+//! cell with both neighbors in each direction, twelve numbers side by side (PackGatherField in
+//! 3-D); from a conserved state: the velocity of every cell first (PackGasGather in 3-D).
+
+void DustGasDrag::PackGatherField3D(const DvceArray5D<Real> &vel) {
+  // room for the halo slots (their values come from HaloForwardPack)
+  const int nmb = pmy_pack->nmb_thispack, nk = vel.extent_int(2);
+  const int nj = vel.extent_int(3), ni = vel.extent_int(4);
+  const int nslot = std::max(std::max(nmb, vel.extent_int(0)), leaf_traversal3d.nfld);
+  if (gpack3.extent_int(0) != nslot || gpack3.extent_int(1) != nk ||
+      gpack3.extent_int(2) != nj || gpack3.extent_int(3) != ni) {
+    Kokkos::realloc(gpack3, nslot, nk, nj, ni, 12);
+  }
+  auto gp = gpack3;
+  auto v = vel;
+  par_for("dust_gather_pack3d", DevExeSpace(), 0, nmb-1, 1, nk-2, 1, nj-2, 1, ni-2,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    for (int c=0; c<3; ++c) {
+      gp(m,k,j,i,c) = v(m,c,k,j,i);
+      gp(m,k,j,i,3+c) = v(m,c,k,j,i+1) - v(m,c,k,j,i-1);
+      gp(m,k,j,i,6+c) = v(m,c,k,j+1,i) - v(m,c,k,j-1,i);
+      gp(m,k,j,i,9+c) = v(m,c,k+1,j,i) - v(m,c,k-1,j,i);
+    }
+  });
+  HaloForwardPack(gpack3);   // the owners' values on the halo blocks
+}
+
+void DustGasDrag::PackGasGather3D(const DvceArray5D<Real> &u) {
+  auto uold = u;
+  if (uvel_pred.extent(0) != uold.extent(0) || uvel_pred.extent(2) != uold.extent(2)) {
+    Kokkos::realloc(uvel_pred, uold.extent(0), 3, uold.extent(2), uold.extent(3),
+                    uold.extent(4));
+  }
+  auto uvel = uvel_pred;
+  const int nmb_ = pmy_pack->nmb_thispack;
+  const int nk_ = uold.extent_int(2), nj_ = uold.extent_int(3), ni_ = uold.extent_int(4);
+  par_for("dust_pc2_predictor_gasvel3d", DevExeSpace(), 0, nmb_-1, 0, nk_-1, 0, nj_-1, 0, ni_-1,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    const Real invrho = 1.0/uold(m,IDN,k,j,i);
+    uvel(m,0,k,j,i) = uold(m,IM1,k,j,i)*invrho;
+    uvel(m,1,k,j,i) = uold(m,IM2,k,j,i)*invrho;
+    uvel(m,2,k,j,i) = uold(m,IM3,k,j,i)*invrho;
+  });
+  PackGatherField3D(uvel_pred);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::CloudPredictorT
+//! \brief The production refinable-cloud PC2 predictor (DepositDrag, linear gather) on either
+//! traversal (the 2-D kernel of DepositDrag and the 3-D one written once, the
+//! per-dimension expressions in LeafApi::GatherLinear and Measure): the linear gather of the
+//! step-start gas velocity (u1) over the cloud, the drag impulse deposited with the cloud's own
+//! weights (the gather's when the shapes agree) into qdep 1-3 (and 4 with rate_dep).
+
+template <class LTT>
+void DustGasDrag::CloudPredictorT(const LTT &lt, const bool rate_dep) {
+  using A = LeafApi<LTT>;
+  constexpr int kC = A::kCache;
+  particles::Particles *ppar = pmy_pack->ppart;
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
+  const int npart = ppar->nprtcl_thispack;
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const Real dt = pmy_pack->pmesh->dt;
+  auto &qdep_ = qdep;
+  if constexpr (A::kDim == 3) {
+    UpdateShear3D(pmy_pack->pmesh->time);   // positions at the start of the step
+    PackGasGather3D(pmy_pack->phydro->u1);
+  } else {
+    PackGasGather(pmy_pack->phydro->u1);
+  }
+  const LTT ltc = lt;   // (a copy for the kernel; the shear set above)
+  auto gp = (A::kDim == 3) ? gpack3 : gpack;
+  auto body = KOKKOS_LAMBDA(const int p) {
+    using T = CloudGeometry;
+    Real x[3];
+    A::Load(pr, p, x);
+    const int am = ltc.Anchor(pi(PGID,p));
+    const int lev = pi(PLEV,p);
+    Real ug[3] = {0.0, 0.0, 0.0};
+    // the gather's leaf weights are the deposit's: keep them
+    int nt = 0, tt[kC];
+    Real tw[kC];
+    const int gcode = T::GatherCode(lev);
+    // same shape for the gather and the deposit (the point flag changes moments only)
+    const bool same = (gcode & ~T::kCloudGatherPoint) == lev;
+    A::ForEachMoment(ltc, x, gcode, am,
+    [&](const int target, const Real w, const Real m1x, const Real m1y, const Real m1z) {
+      A::GatherLinear(ltc, gp, target, w, m1x, m1y, m1z, x, is, js, ks, ug);
+      if (nt < kC) {tt[nt] = target; tw[nt] = w;}
+      ++nt;
+    });
+    const Real mass_rate = pr(IPM,p)/pr(IPTS,p);
+    const Real gx = -dt*mass_rate*(ug[0] - pr(IPVX,p));
+    const Real gy = -dt*mass_rate*(ug[1] - pr(IPVY,p));
+    const Real gz = -dt*mass_rate*(ug[2] - pr(IPVZ,p));
+    auto add = [&](const int target, const Real w) {
+      int tb, tk, tj, ti;
+      A::Decode(ltc, target, tb, tk, tj, ti);
+      const Real inv_volume = 1.0/A::Measure(ltc, tb);
+      DepositAdd(&qdep_(tb,1,tk,tj,ti), inv_volume*w*gx);
+      DepositAdd(&qdep_(tb,2,tk,tj,ti), inv_volume*w*gy);
+      DepositAdd(&qdep_(tb,3,tk,tj,ti), inv_volume*w*gz);
+      if (rate_dep) DepositAdd(&qdep_(tb,4,tk,tj,ti), inv_volume*w*mass_rate);
+    };
+    if (same && nt <= kC) {
+      for (int q=0; q<nt; ++q) if (tw[q] != 0.0) add(tt[q], tw[q]);
+    } else {
+      A::ForEachWeight(ltc, x, lev, am, add);
+    }
+  };
+  const char *label = (A::kDim == 3) ? "dust_pc2_cloud3d_predictor" : "dust_pc2_cloud_predictor_linear";
+  if (A::kDim == 2) CloudOrderCount(cloud_ord_n > 0);
+  if (cloud_ord_n > 0) {   // (cloud_order_interval) in the cell-sorted index order
+    CloudParForOrdered(label, npart, cloud_ord, cloud_ord_n, body);
+  } else {
+    CloudParFor(label, npart, body);
+  }
+  // deposits on halo blocks back to their owners; component 4 (stiffness) only when the stiffness
+  // monitor, dt limit or predictor damping reads it (rate_dep, the same on every rank)
+  HaloReverseAdd(qdep, 1, rate_dep ? 4 : 3);
+}
+template void DustGasDrag::CloudPredictorT<LeafTraversal>(const LeafTraversal &, const bool);
+template void DustGasDrag::CloudPredictorT<LeafTraversal3D>(const LeafTraversal3D &, const bool);
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::CloudAdvanceT
+//! \brief The production refinable-cloud PC2 advance (ExplicitPush, linear gather) on either
+//! traversal (the 2-D kernel of ExplicitPush and the 3-D one written once, the
+//! per-dimension steps in CloudPC2Push and LeafApi): the linear gather of the midpoint gas velocity
+//! u* at the midpoint, the implicit-midpoint kick and drift, the impulse deposited into dmom with
+//! the cloud's weights.  dmom is cleared by the caller (ExplicitPush).
+
+template <class LTT>
+void DustGasDrag::CloudAdvanceT(const LTT &lt) {
+  using A = LeafApi<LTT>;
+  using PU = CloudPC2Push<LTT>;
+  constexpr int kC = A::kCache;
+  particles::Particles *ppar = pmy_pack->ppart;
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
+  const int npart = ppar->nprtcl_thispack;
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const Real dt = pmy_pack->pmesh->dt;
+  const bool br = back_reaction;
+  const bool is_sbox = is_shearing_box, is_strat = is_stratified;
+  const Real qshear_ = qshear, omega0_ = omega0, aphi = const_accel_phi;
+  auto &dmom_ = dmom;
+  if constexpr (A::kDim == 3) {
+    // the gas is sampled in its t^n orbital-advection frame (the remap runs after this
+    // gather and the impulse deposit), so the shear-periodic images are those of t^n
+    UpdateShear3D(pmy_pack->pmesh->time);
+    PackGatherField3D(ustar);
+  } else {
+    PackGatherField(ustar);
+  }
+  const LTT ltc = lt;   // (a copy for the kernel; the shear set above)
+  auto gp = (A::kDim == 3) ? gpack3 : gpack;
+  auto body = KOKKOS_LAMBDA(const int p) {
+    using T = CloudGeometry;
+    // the gather's leaf weights are the deposit's: keep them
+    int nt = 0, tt[kC];
+    Real tw[kC];
+    const Real x0[3] = {pr(IPX1,p), pr(IPY1,p), pr(IPZ1,p)};
+    const int am = ltc.Anchor(pi(PGID,p));
+    const Real v0[3] = {pr(IPVX1,p), pr(IPVY1,p), pr(IPVZ1,p)};
+    Real xh[3], xg[3];
+    PU::Midpoint(x0, v0, dt, is_sbox, qshear_, omega0_, xh, xg);
+    Real ug[3] = {0.0, 0.0, 0.0};
+    const int glev = T::GatherCode(pi(PLEV,p));
+    // same shape for the gather and the deposit (the point flag changes moments only)
+    const bool same = (glev & ~T::kCloudGatherPoint) == pi(PLEV,p);
+    A::ForEachMoment(ltc, xg, glev, am,
+    [&](const int target, const Real w, const Real m1x, const Real m1y, const Real m1z) {
+      A::GatherLinear(ltc, gp, target, w, m1x, m1y, m1z, xg, is, js, ks, ug);
+      if (nt < kC) {tt[nt] = target; tw[nt] = w;}
+      ++nt;
+    });
+    const Real h = 0.5*dt;
+    const Real lambda = h/pr(IPTS,p);
+    const Real aa = 1.0 + lambda;
+    Real r[3] = {v0[0] + lambda*ug[0], v0[1] + lambda*ug[1], v0[2] + lambda*ug[2]};
+    Real vh[3];
+    PU::Kick(h, aa, r, xh, is_sbox, is_strat, qshear_, omega0_, aphi, vh);
+    pr(IPVX,p) = 2.0*vh[0] - v0[0];
+    pr(IPVY,p) = 2.0*vh[1] - v0[1];
+    pr(IPVZ,p) = 2.0*vh[2] - v0[2];
+    PU::Drift(pr, p, x0, xh, vh, dt, is_sbox, qshear_, omega0_);
+    pr(IPX1,p) = xh[0]; pr(IPY1,p) = xh[1]; pr(IPZ1,p) = xh[2];
+    const Real dvx_drag = dt*(ug[0]-vh[0])/pr(IPTS,p);
+    const Real dvy_drag = dt*(ug[1]-vh[1])/pr(IPTS,p);
+    const Real dvz_drag = dt*(ug[2]-vh[2])/pr(IPTS,p);
+    pr(IPRX,p) = dvx_drag;
+    pr(IPRY,p) = dvy_drag;
+    pr(IPRZ,p) = dvz_drag;
+    if (!br) return;
+    const Real mass = -pr(IPM,p);
+    auto add = [&](const int target, const Real w) {
+      int tb, tk, tj, ti;
+      A::Decode(ltc, target, tb, tk, tj, ti);
+      const Real dw = mass*w/A::Measure(ltc, tb);
+      DepositAdd(&dmom_(tb,0,tk,tj,ti), dw*dvx_drag);
+      DepositAdd(&dmom_(tb,1,tk,tj,ti), dw*dvy_drag);
+      DepositAdd(&dmom_(tb,2,tk,tj,ti), dw*dvz_drag);
+    };
+    if (same && nt <= kC) {
+      for (int q=0; q<nt; ++q) if (tw[q] != 0.0) add(tt[q], tw[q]);
+    } else {
+      A::ForEachWeight(ltc, xg, pi(PLEV,p), am, add);
+    }
+  };
+  const char *label = (A::kDim == 3) ? "dust_pc2_cloud3d_advance" : "dust_pc2_advance_linear";
+  if (A::kDim == 2) CloudOrderCount(cloud_ord_n > 0);
+  if (cloud_ord_n > 0) {   // (cloud_order_interval) in the cell-sorted index order
+    CloudParForOrdered(label, npart, cloud_ord, cloud_ord_n, body);
+  } else {
+    CloudParFor(label, npart, body);
+  }
+  if (br) HaloReverseAdd(dmom, 0, 3);   // deposits on halo blocks back to their owners
+}
+template void DustGasDrag::CloudAdvanceT<LeafTraversal>(const LeafTraversal &);
+template void DustGasDrag::CloudAdvanceT<LeafTraversal3D>(const LeafTraversal3D &);
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::DepositCloudDensity3D
+//! \brief Dust density (component 0) and momentum density (1-3) of the clouds on the leaves of
+//! this rank (diagnostics; f is (re)allocated to the size of qdep with 4 components).  Several
+//! ranks: the deposits on halo blocks are added to their owners (the halo slots keep this rank's
+//! share).  species >= 0: the clouds of that species (0-based) alone.
+
+void DustGasDrag::DepositCloudDensity3D(DvceArray5D<Real> &f, const int species,
+                                        const bool density_only) {
+  if (f.extent_int(0) != qdep.extent_int(0) || f.extent_int(1) != 4 ||
+      f.extent_int(2) != qdep.extent_int(2) || f.extent_int(3) != qdep.extent_int(3) ||
+      f.extent_int(4) != qdep.extent_int(4)) {
+    Kokkos::realloc(f, qdep.extent(0), 4, qdep.extent(2), qdep.extent(3), qdep.extent(4));
+  }
+  Kokkos::deep_copy(f, 0.0);
+  UpdateShear3D(pmy_pack->pmesh->time);
+  particles::Particles *ppar = pmy_pack->ppart;
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
+  const int npart = ppar->nprtcl_thispack;
+  const auto lt = leaf_traversal3d;
+  auto ff = f;
+  // (written once, CloudFieldDepositT)
+  CloudFieldDepositT<LeafTraversal3D, false>("dust_cloud3d_density", lt, pr, pi, npart, species,
+                                             false, density_only ? 1 : 4, ff, CloudCodeSame());
+  // several ranks: the owners hold every rank's clouds
+  HaloReverseAdd(f, 0, density_only ? 1 : 4);
+}
+
+}  // namespace dust

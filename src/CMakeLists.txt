@@ -16,6 +16,7 @@ add_executable(
         bvals/buffs_fc.cpp
         bvals/bvals_cc.cpp
         bvals/bvals_dep.cpp
+        bvals/bvals_dep_general.cpp
         bvals/bvals_fc.cpp
         bvals/bvals_part.cpp
         bvals/bvals_tasks.cpp
@@ -39,12 +40,54 @@ add_executable(
 
         driver/driver.cpp
 
+        gravity/sparse_mg.cpp
+        gravity/composite.cpp
+        gravity/mesh_geometry.cpp
+        gravity/gpu_irregular.cpp
+        gravity/geometric_mg.cpp
+        gravity/vacuum_mesh.cpp
+        gravity/vacuum_boundary.cpp
+        gravity/self_gravity.cpp
+        gravity/restart.cpp
+        gravity/slab_boundary.cpp
+        pgen/tests/self_gravity_wave.cpp
+        pgen/dust_amr/dust_freefall.cpp
+        pgen/dust_amr/dust_jeans.cpp
+        pgen/dust_amr/dust_sg_shwave.cpp
+        pgen/dust_amr/dust_gas_shwave.cpp
+        pgen/dust_amr/dust_setup.cpp
+        pgen/dust_amr/dust_refine_from.cpp
+        pgen/dust_amr/dust_clouds_from.cpp
+        pgen/dust_amr/dust_snapshots.cpp
+        pgen/dust_amr/dust_si_unstrat.cpp
+        pgen/dust_amr/dust_si_strat.cpp
+        pgen/dust_amr/dust_damping_amr.cpp
+        pgen/dust_amr/dusty_wave_amr.cpp
+
         dust/dust.cpp
         dust/dust_density.cpp
         dust/dust_newdt.cpp
+        dust/dust_dtdiag.cpp
         dust/dust_pm.cpp
         dust/dust_push.cpp
         dust/dust_solver.cpp
+        dust/dust_cloud.cpp
+        dust/dust_cloud_device.cpp
+        dust/dust_resample.cpp
+        dust/dust_resample_device.cpp
+        dust/dust_leaf.cpp
+        dust/dust_cloud3d.cpp
+        dust/dust_imex3d.cpp
+        dust/dust_imex3d_dc.cpp
+        dust/dust_cloud2d_dc.cpp
+        dust/dust_gravity.cpp
+        dust/dust_gravity_points.cpp
+        dust/dust_halo.cpp
+        dust/dust_split_velocity.cpp
+        dust/dust_amr.cpp
+        dust/dust_restart.cpp
+        dust/dust_science.cpp
+        dust/dust_species.cpp
         dust/dust_tasks.cpp
 
         dyn_grmhd/dyn_grmhd.cpp
@@ -104,10 +147,11 @@ add_executable(
         outputs/cartgrid.cpp
         outputs/derived_variables.cpp
         outputs/binary.cpp
+        outputs/pbin.cpp
+        outputs/phst.cpp
         outputs/eventlog.cpp
         outputs/formatted_table.cpp
         outputs/history.cpp
-        outputs/particle_history.cpp
         outputs/restart.cpp
         outputs/spherical_surface.cpp
         outputs/coarsened_binary.cpp
@@ -134,8 +178,11 @@ add_executable(
         pgen/tests/lw_implode.cpp
         pgen/tests/orszag_tang.cpp
         pgen/tests/mri3d.cpp
+        pgen/tests/oblique_shock.cpp
+        pgen/tests/iso_collision.cpp
         pgen/tests/shock_tube.cpp
         pgen/tests/shwave.cpp
+        pgen/tests/simple_wave.cpp
         pgen/tests/streaming_linear.cpp
         pgen/tests/rad_beam.cpp
         pgen/tests/rad_linear_wave.cpp
@@ -144,6 +191,7 @@ add_executable(
 
         pgen/unit_tests/eos_compose.cpp
         pgen/unit_tests/gauss_legendre.cpp
+        pgen/unit_tests/prolong_amp_unit.cpp
 
         radiation/radiation.cpp
         radiation/radiation_fluxes.cpp
@@ -160,6 +208,9 @@ add_executable(
         shearing_box/shearing_box.cpp
         shearing_box/shearing_box_cc.cpp
         shearing_box/shearing_box_fc.cpp
+        shearing_box/shearing_box_flux.cpp
+        shearing_box/shearing_box_pull.cpp
+        shearing_box/shearing_box_plan.cpp
         shearing_box/shearing_box_srcterms.cpp
         shearing_box/shearing_box_tasks.cpp
 
@@ -196,6 +247,15 @@ add_executable(
         z4c/z4c_amr.cpp
         z4c/cce/cce.cpp
 )
+
+# (hidden key <gravity>/test_gpu_assembly) the irregular self-gravity rows on the device: compiled
+# without floating-point contraction; the code calls fma where the host compiler contracts
+set(gravity_irregular_options -ffp-contract=off)
+if (Kokkos_ENABLE_CUDA)
+  list(APPEND gravity_irregular_options --fmad=false)
+endif()
+set_source_files_properties(gravity/gpu_irregular.cpp PROPERTIES
+                            COMPILE_OPTIONS "${gravity_irregular_options}")
 
 # custom problem generator to be included in compile
 # specify on command line using '-D PROBLEM=file' where 'file' is name of file in

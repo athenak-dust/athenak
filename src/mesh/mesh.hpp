@@ -119,12 +119,22 @@ class Mesh {
   int nmb_total;           // total number of MeshBlocks across all levels/ranks
   int nmb_thisrank;        // number of MeshBlocks on this MPI rank (local)
   int nmb_maxperrank;      // max allowed number of MBs per device (memory limit for AMR)
+  // a regrid would put more MeshBlocks on a rank than
+  // max_nmb_per_rank: the regrid is not done and the run stops with its final outputs (a restart
+  // file) instead of exiting at once
+  bool stop_max_nmb = false;
+  // LoadBalance: the contiguous partition with the smallest largest rank cost (set by
+  // <dust>/load_balance_minmax, default true in dust runs) instead of the greedy fill from the
+  // last rank
+  bool lb_minmax = false;
 
   int root_level; // logical level of root (physical) grid (e.g. Fig. 3 of method paper)
   int max_level;  // logical level of maximum refinement grid in Mesh
 
   int nprtcl_thisrank;     // number of particles this rank
-  int nprtcl_total;        // total number of particles across all ranks
+  // total number of particles across all ranks (64-bit: a rank holds fewer than 2^31
+  // particles, all ranks together may hold more; particles/particle_counts.hpp)
+  std::int64_t nprtcl_total;
 
   // following 3x arrays allocated with length [nmb_total] in BuildTreeFromXXXX()
   float *cost_eachmb;            // cost of each MeshBlock
@@ -183,6 +193,9 @@ class Mesh {
  private:
   std::unique_ptr<MeshBlockTree> ptree;  // pointer to root node in binary/quad/oct-tree
   void LoadBalance(float *clist, int *rlist, int *slist, int *nlist, int nb);
+  // the partition strategy of every LoadBalance of the run (lb_minmax), fixed before the first
+  // partition of BuildTreeFromScratch / BuildTreeFromRestart (load_balance.cpp)
+  void SetLoadBalanceStrategy(ParameterInput *pin);
   int amr_lb_seq_ = 0;
 };
 #endif  // MESH_MESH_HPP_

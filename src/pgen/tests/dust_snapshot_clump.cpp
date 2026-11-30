@@ -31,6 +31,7 @@
 
 #include "athena.hpp"
 #include "dust/dust.hpp"
+#include "dust/dust_species.hpp"
 #include "globals.hpp"
 #include "hydro/hydro.hpp"
 #include "mesh/mesh.hpp"
@@ -226,6 +227,7 @@ Real MapCoordinate(float source, Real source_min, Real source_max,
 //! \brief Initialize a controllable dust benchmark from a particle-snapshot template.
 
 void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
+  dust::RequireLegacySpeciesInit(pin, "dust_snapshot_clump");  // legacy species keys only
   user_hist_func = DustSnapshotClumpHistory;
   if (restart) return;
 
@@ -239,10 +241,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   std::string path = pin->GetString("problem", "snapshot_file");
   ParticleSnapshot snapshot = ReadParticleVTK(path);
-  int target_count = pmy_mesh_->nprtcl_total;
-  if (target_count <= 0 || target_count > snapshot.count) {
+  // (the total is 64-bit; checked against the int count of the snapshot before narrowing)
+  const std::int64_t target_total = pmy_mesh_->nprtcl_total;
+  if (target_total <= 0 || target_total > snapshot.count) {
     Fatal("The ppc-derived target particle count must be in [1, snapshot particle count]");
   }
+  const int target_count = static_cast<int>(target_total);
 
   // Select an exact-size, deterministic, unbiased subset by sorting source indices by a
   // stable integer hash of their original particle tags.  The same result is obtained
@@ -354,7 +358,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     for (int d=0; d<3; ++d) vmax = std::max(vmax, fabs(pv[d]));
     for (int n=0; n<ppar->nrdata; ++n) hpr(n,p) = 0.0;
     hpi(PGID,p) = pmbp->gids + lp.local_block;
-    hpi(PTAG,p) = snapshot.tag[lp.source_index];
+    SetTag(hpi, p, static_cast<std::uint64_t>(snapshot.tag[lp.source_index]));
     hpi(PSP,p) = s;
     hpr(IPX,p) = hpr(IPX1,p) = lp.x;
     hpr(IPY,p) = hpr(IPY1,p) = lp.y;

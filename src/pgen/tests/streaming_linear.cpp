@@ -16,13 +16,15 @@
 //!     f(x,z,t) = -[Re(f~)sin(kx x - wR t) + Im(f~)cos(kx x - wR t)] e^{st} sin(kz z)
 //! The complex amplitudes f~ (in code units), the wavenumbers, and the complex
 //! frequency are supplied through <problem> parameters (computed by an external
-//! eigensolver; see the phase-2 validation notebook). The particle density wave is
-//! imprinted by displacing a quiet-start lattice, chosen by <problem>/cold_start:
+//! eigensolver). The particle density wave is imprinted by displacing a quiet-start
+//! lattice, chosen by <problem>/cold_start:
 //!   radial (default): radial displacements only, xi_x = -(A/kx) sin(kx x) cos(kz z);
 //!   yj07: the "cold start" of Youdin & Johansen (2007, App. C) -- the standing wave as two
 //!         plane waves k+- = (kx, +-kz) of amplitude A/2, each shifted ALONG k+- (their
 //!         eq. C2) plus the second-order shift that removes the 2k+- harmonic (eq. C6).
+//!         (the lattice and the 2-D refinable clouds; not the 3-D clouds)
 //! Both seed the same density to first order (they differ by a solenoidal shift).
+//! The multi-species version of this test (Zhu & Yang 2021) is streaming_linear_multi.
 //!
 //! With <problem>/user_hist = true, the history records the complex Fourier projection
 //! of the particle mass distribution and of the gas density/radial-velocity fields onto
@@ -35,9 +37,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <numeric>
+#include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // Athena++ headers
@@ -53,24 +60,98 @@
 #include "eos/eos.hpp"
 #include "hydro/hydro.hpp"
 #include "particles/particles.hpp"
+#include "particles/particle_counts.hpp"
 #include "dust/dust.hpp"
+#include "dust/dust_species.hpp"
 #include "outputs/outputs.hpp"
 
 // user history: Fourier projections onto the seeded mode
 void StreamingLinearHistory(HistoryData *pdata, Mesh *pm);
+void StreamingLinearHistory3D(HistoryData *pdata, Mesh *pm);   // 3-D refinable clouds
+void StreamingKx0Filter(Mesh *pm, const Real bdt);
+bool kx0_filter_phi = false;  // also filter the azimuthal momentum (IM3 in the 2-D r-z box)
+Real kx0_filter_tstart = 0.0;  // the filter acts from this time on
 
 namespace {
 
 // mode parameters cached for the history function
 Real kx_ = 0.0, kz_ = 0.0, rho0_ = 1.0;
-// NSH background subtracted by the mode-amplitude history columns (see
+// NSH background subtracted by the peak-amplitude history columns (see
 // StreamingLinearHistory): gas and particle drift velocities and the dust density
 Real ugx_ = 0.0, ugp_ = 0.0, vnx_ = 0.0, vnp_ = 0.0, rhop0_ = 0.0;
+bool snapshots_ = false;
+int snapshot_number_ = 0;
+// refinable clouds: the particle projection is weighted by the cloud's Fourier
+// transform sinc^2(k ell/2) per direction, which is invariant under the two-scale split
+bool cloud_mode_ = false;
+Real cloud_root_dx1_ = 0.0, cloud_root_dx2_ = 0.0;
+std::string snapshot_basename_;
+int snapshot_every_ = 1, snapshot_calls_ = 0;   // write every N-th history call
+// native restart: the snapshot counters are kept in the input block
+// <problem> (rst_snapshot_number, rst_snapshot_calls), which every restart file carries
+ParameterInput *lina_pin_ = nullptr;
+
+// Opt-in, single-rank diagnostic output at the history cadence. Native binary and
+// particle-VTK output round to float, which erases the small LinA perturbations.
+// Header: ASCII magic, then time/cycle/ncell/nparticle. Payload: native-endian f64
+// cell rows [x,z,dx,dz,rho,mx,mz,mphi], then particle rows
+// [x,z,m,vx,vz,vphi,tag,level] (v2; v1 had no level column).
+void WriteStreamingSnapshot(Mesh *pm) {
+  auto *pack = pm->pmb_pack;
+  auto &ind = pm->mb_indcs;
+  auto gas = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pack->phydro->u0);
+  auto pr = Kokkos::create_mirror_view_and_copy(HostMemSpace(),
+                                               pack->ppart->prtcl_rdata);
+  auto pi = Kokkos::create_mirror_view_and_copy(HostMemSpace(),
+                                               pack->ppart->prtcl_idata);
+  int ncell = pack->nmb_thispack*ind.nx1*ind.nx2;
+  int npart = pack->ppart->nprtcl_thispack;
+  std::vector<double> cells;
+  std::vector<double> particles;
+  cells.reserve(8*ncell);
+  particles.reserve(8*npart);
+  for (int m=0; m<pack->nmb_thispack; ++m) {
+    const auto &size = pack->pmb->mb_size.h_view(m);
+    for (int j=ind.js; j<=ind.je; ++j) {
+      for (int i=ind.is; i<=ind.ie; ++i) {
+        cells.insert(cells.end(), {size.x1min + (i-ind.is+0.5)*size.dx1,
+            size.x2min + (j-ind.js+0.5)*size.dx2, size.dx1, size.dx2,
+            gas(m,IDN,ind.ks,j,i), gas(m,IM1,ind.ks,j,i),
+            gas(m,IM2,ind.ks,j,i), gas(m,IM3,ind.ks,j,i)});
+      }
+    }
+  }
+  for (int p=0; p<npart; ++p) {
+    particles.insert(particles.end(), {pr(IPX,p), pr(IPY,p), pr(IPM,p),
+        pr(IPVX,p), pr(IPVY,p), pr(IPVZ,p), static_cast<double>(GetTag(pi,p)),
+        static_cast<double>(pi(PLEV,p))});
+  }
+  char number[32];
+  std::snprintf(number, sizeof(number), ".%05d.lina", snapshot_number_++);
+  if (lina_pin_ != nullptr) lina_pin_->SetInteger("problem", "rst_snapshot_number", snapshot_number_);
+  std::string filename = snapshot_basename_ + number;
+  FILE *file = std::fopen(filename.c_str(), "wb");
+  if (file == nullptr) {
+    std::cerr << "Cannot open LinA snapshot " << filename << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  bool ok = std::fprintf(file, "AthenaK LinA snapshot v2 f64-native\n"
+      "%.17g %d %d %d\n", pm->time, pm->ncycle, ncell, npart) > 0;
+  ok = (std::fwrite(cells.data(), sizeof(double), cells.size(), file)
+        == cells.size()) && ok;
+  ok = (std::fwrite(particles.data(), sizeof(double), particles.size(), file)
+        == particles.size()) && ok;
+  ok = (std::fclose(file) == 0) && ok;
+  if (!ok) {
+    std::cerr << "Failed writing LinA snapshot " << filename << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+}
 
 //----------------------------------------------------------------------------------------
 //! \fn SolveNSH2
 //! \brief Single-species NSH drift equilibrium (specialization of the solver in
-//! dust_nsh.cpp): with tau = taus*omega0 dimensionless and kappa2 = 2*(2-q),
+//! dust_setup.cpp): with tau = taus*omega0 dimensionless and kappa2 = 2*(2-q),
 //! the closed-form solution of the 4x4 linear system.
 
 void SolveNSH2(const Real omega0, const Real qshear, const Real ax,
@@ -105,6 +186,24 @@ void SolveNSH2(const Real omega0, const Real qshear, const Real ax,
   ugx = x[0]; ugp = x[1]; vx = x[2]; vp = x[3];
 }
 
+//----------------------------------------------------------------------------------------
+//! \fn CacheNSH
+//! \brief NSH background (with the optional radial boost) for the history's peak-amplitude
+//! columns; called at start AND on restart, where the generator returns before its own solve.
+
+void CacheNSH(ParameterInput *pin, MeshBlockPack *pmbp) {
+  if (pmbp->pdust == nullptr || pmbp->pdust->nspecies != 1 ||
+      !pin->DoesBlockExist("shearing_box")) return;
+  Real omega0 = pin->GetReal("shearing_box","omega0");
+  Real qshear = pin->GetReal("shearing_box","qshear");
+  Real eps = pin->GetReal("problem","eps");
+  Real ax = 2.0*omega0*pin->GetReal("problem","etavk");
+  Real boost = pin->GetOrAddReal("problem", "boost_vx", 0.0);
+  SolveNSH2(omega0, qshear, ax, eps, pmbp->pdust->taus.h_view(0), ugx_, ugp_, vnx_, vnp_);
+  ugx_ += boost;  vnx_ += boost;
+  rhop0_ = eps*rho0_;
+}
+
 } // namespace
 
 //----------------------------------------------------------------------------------------
@@ -112,14 +211,76 @@ void SolveNSH2(const Real omega0, const Real qshear, const Real ax,
 //! \brief Problem Generator for linear streaming-instability eigenmodes
 
 void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) {
-  user_hist_func = StreamingLinearHistory;
+  // stop on <dust> abundance/sampling keys, which this generator does not implement
+  dust::RequireLegacySpeciesInit(pin, "streaming_linear");
+  // in 3-D the mode lies in the x1-x3 plane (x2 the azimuth, the state uniform in x2);
+  // StreamingLinearHistory also projects the 3-D point-particle lattice with x3 vertical
+  user_hist_func = (pmy_mesh_->three_d && pmy_mesh_->pmb_pack->pdust != nullptr &&
+                    pmy_mesh_->pmb_pack->pdust->Clouds3D()) ? StreamingLinearHistory3D
+                                                           : StreamingLinearHistory;
+  // dynamic mesh: scheduled refinement request
+  if (pmy_mesh_->adaptive && pin->DoesBlockExist("dust")) {
+    dust::SetupScheduledRefinement(pin);
+    user_ref_func = dust::ScheduledRefinement;
+    // optional: refine on the dust density instead of the schedule
+    if (dust::GetAmrDensityTrigger(pin)) {
+      dust::SetupDensityTrigger(pin);
+      user_ref_func = dust::DensityRefinement;
+    }
+    if (pin->GetOrAddBoolean("problem", "prescribed_gas", false)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/prescribed_gas keeps a copy of the mesh layout and is not "
+                << "available with adaptive refinement" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+  // <problem>/kx0_filter (diagnostic): with <problem>/user_srcs = true,
+  // remove the z-dependent k_x = 0 part of the gas radial momentum every stage
+  if (pin->GetOrAddBoolean("problem", "kx0_filter", false)) user_srcs_func = StreamingKx0Filter;
+  kx0_filter_phi = pin->GetOrAddBoolean("problem", "kx0_filter_phi", false);
+  kx0_filter_tstart = pin->GetOrAddReal("problem", "kx0_filter_tstart", 0.0);
   // cache mode parameters for the history function (also needed on restart)
   kx_ = pin->GetReal("problem","kx");
   kz_ = pin->GetReal("problem","kz");
   rho0_ = pin->GetOrAddReal("problem","rho0",1.0);
-  // everything up to the NSH solve below only reads parameters and checks the setup, so it
-  // runs on restart too: the history function's peak-amplitude columns subtract the NSH
-  // background (ugx_, ugp_, vnx_, vnp_, rhop0_), which must be set before returning
+  snapshots_ = pin->GetOrAddBoolean("problem", "double_precision_snapshots", false);
+  if (snapshots_) {
+    if (global_variable::nranks != 1 ||
+        !pin->GetOrAddBoolean("problem", "user_hist", false)) {
+      std::cerr << "LinA snapshots require a single-rank run with user_hist=true"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    snapshot_basename_ = pin->GetString("job", "basename");
+    snapshot_number_ = 0;
+    snapshot_every_ = std::max(1, pin->GetOrAddInteger("problem", "snapshot_every", 1));
+    snapshot_calls_ = 0;
+  }
+  if (restart && pin->GetOrAddBoolean("problem", "prescribed_gas", false)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<problem>/prescribed_gas (diagnostic) requires a fresh run" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  lina_pin_ = pin;
+  if (restart) {
+    // native restart: gas, particles and the dust counters come from the
+    // file; here only what the history function needs
+    if (snapshots_) {
+      snapshot_number_ = pin->GetOrAddInteger("problem", "rst_snapshot_number", 0);
+      snapshot_calls_ = pin->GetOrAddInteger("problem", "rst_snapshot_calls", 0);
+    }
+    MeshBlockPack *pr = pmy_mesh_->pmb_pack;
+    if (pr->pdust != nullptr) {
+      cloud_mode_ = (pr->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud);
+      if (cloud_mode_) {
+        cloud_root_dx1_ = pr->pdust->cloud_geometry.root_dx1;
+        cloud_root_dx2_ = pmy_mesh_->three_d ? pr->pdust->leaf_traversal3d.root_dx3
+                                             : pr->pdust->cloud_geometry.root_dx2;
+      }
+    }
+    CacheNSH(pin, pr);
+    return;
+  }
 
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
   if (pmbp->phydro == nullptr || pmbp->ppart == nullptr || pmbp->pdust == nullptr ||
@@ -129,10 +290,20 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
               << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  if (pmy_mesh_->three_d || pmbp->pdust->nspecies != 1) {
+  // also a 3-D shearing box (x1 radial, x2 azimuthal, x3 vertical), the mode independent
+  // of x2, with the lattice (point particles; none of the 2-D diagnostics below).
+  // Refinable clouds in 3-D: their setup is the 3-D branch below
+  const bool lina3d = pmy_mesh_->three_d;
+  if (pmbp->pdust->nspecies != 1 ||
+      (lina3d && ((pmbp->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud &&
+                   !pmbp->pdust->Clouds3D()) ||
+                  pin->GetOrAddBoolean("problem", "prescribed_gas", false) ||
+                  pin->GetOrAddBoolean("problem", "double_precision_snapshots", false) ||
+                  pin->GetOrAddBoolean("problem", "kx0_filter", false) ||
+                  pin->GetOrAddReal("problem", "boost_vx", 0.0) != 0.0))) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "Streaming test requires 2D r-z geometry and a single dust species"
-              << std::endl;
+              << "Streaming test requires a single dust species; in 3-D the lattice or 3-D "
+              << "refinable clouds, without the 2-D diagnostics" << std::endl;
     std::exit(EXIT_FAILURE);
   }
 
@@ -174,8 +345,246 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   // NSH background drift
   Real ugx, ugp, vnx, vnp;
   SolveNSH2(omega0, qshear, ax, eps, taus, ugx, ugp, vnx, vnp);
-  ugx_ = ugx; ugp_ = ugp; vnx_ = vnx; vnp_ = vnp; rhop0_ = eps*rho0;
-  if (restart) return;
+
+  // Optional radial Galilean boost W of the whole equilibrium (gas and dust).  In the
+  // axisymmetric shearing box a uniform radial velocity changes only the azimuthal
+  // Coriolis balance, by -(2-q) Omega W, which a constant azimuthal acceleration
+  // (2-q) Omega W on both species restores exactly; the perturbation equations are then
+  // those of the unboosted problem seen from a frame moving with -W, so the growth rate
+  // is unchanged and the frequency is Doppler shifted by kx W.  Used to hold the dust,
+  // or the eigenmode pattern, at rest relative to the mesh.
+  Real boost = pin->GetOrAddReal("problem", "boost_vx", 0.0);
+  if (boost != 0.0) {
+    Real aphi = (2.0 - qshear)*omega0*boost;
+    bool ok = pin->GetOrAddBoolean("hydro_srcterms", "const_accel2", false);
+    Real gval = ok ? pin->GetReal("hydro_srcterms", "const_accel2_val") : 0.0;
+    int gdir = ok ? pin->GetInteger("hydro_srcterms", "const_accel2_dir") : 0;
+    Real dval = pmbp->pdust->const_accel_phi;
+    if (!ok || gdir != 3 || fabs(gval - aphi) > 1.0e-12*fabs(aphi) ||
+        fabs(dval - aphi) > 1.0e-12*fabs(aphi)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "boost_vx = " << boost << " requires <hydro_srcterms> "
+                << "const_accel2 with const_accel2_dir = 3 and <dust>/test_const_accel_phi, both "
+                << "equal to (2-q)*omega0*boost_vx = " << aphi << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    ugx += boost;
+    vnx += boost;
+    if (global_variable::my_rank == 0) {
+      std::cout << "# streaming_linear: radial boost W = " << boost << ", gas vx = " << ugx
+                << ", dust vx = " << vnx << ", azimuthal accel = " << aphi << std::endl;
+    }
+  }
+
+  CacheNSH(pin, pmbp);
+
+  // particle cold start (see the file header)
+  std::string cold_start = pin->GetOrAddString("problem","cold_start","radial");
+  if (cold_start != "radial" && cold_start != "yj07") {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<problem>/cold_start must be 'radial' or 'yj07', not '" << cold_start
+              << "'" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  const bool yj07 = (cold_start == "yj07");
+  // YJ07 App. C: cos(kx x) cos(kz z) = [cos(k+.x) + cos(k-.x)]/2, k+- = (kx, +-kz); each
+  // plane wave of relative amplitude a = A/2 is seeded by
+  //   xi = -(k/k^2) a sin(k.x0) + (k/(2 k^2)) a^2 sin(2 k.x0)       (eqs. C2, C6)
+  // -> the radial and vertical shifts of the lattice site (x0, z0)
+  const Real yj_a = 0.5*pin->GetReal("problem","drhop_re")/(pin->GetReal("problem","eps")*rho0);
+  const Real yj_k2 = kx*kx + kz*kz;
+  auto yj07_shift = KOKKOS_LAMBDA(Real x0, Real z0, Real &xi_x, Real &xi_z) {
+    Real php = kx*x0 + kz*z0, phm = kx*x0 - kz*z0;
+    Real c1 = yj_a/yj_k2, c2 = 0.5*yj_a*yj_a/yj_k2;
+    xi_x = kx*(-c1*(sin(php) + sin(phm)) + c2*(sin(2.0*php) + sin(2.0*phm)));
+    xi_z = kz*(-c1*(sin(php) - sin(phm)) + c2*(sin(2.0*php) - sin(2.0*phm)));
+  };
+
+  // the 3-D LinA (x1 radial, x2 azimuthal, x3 vertical; the state uniform in x2):
+  // refinable clouds on the root lattice (npar1d^2 per root cell in x1-x3, one per root cell in
+  // x2), split to the leaves, the seed imprinted after the split with seed_after_split
+  if (pmy_mesh_->three_d && pmbp->pdust->Clouds3D()) {
+    if (yj07) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/cold_start = yj07 is not implemented for 3-D clouds" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    for (const char *key : {"prescribed_gas", "kx0_filter", "double_precision_snapshots"}) {
+      if (pin->GetOrAddBoolean("problem", key, false)) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "<problem>/" << key << " is not available in 3-D" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    if (boost != 0.0) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "boost_vx is not available in 3-D" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    auto &ind3 = pmy_mesh_->mb_indcs;
+    const int is3 = ind3.is, ie3 = ind3.ie, js3 = ind3.js, je3 = ind3.je;
+    const int ks3 = ind3.ks, ke3 = ind3.ke, n1 = ind3.nx1, n3 = ind3.nx3;
+    const int nmb3 = pmbp->nmb_thispack;
+    auto &ug = pmbp->phydro->u0;
+    auto &msz3 = pmbp->pmb->mb_size;
+    par_for("stream_gas3d", DevExeSpace(),0,(nmb3-1),ks3,ke3,js3,je3,is3,ie3,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      Real x = CellCenterX(i-is3, n1, msz3.d_view(m).x1min, msz3.d_view(m).x1max);
+      Real z = CellCenterX(k-ks3, n3, msz3.d_view(m).x3min, msz3.d_view(m).x3max);
+      Real ce = cos(kx*x), se = sin(kx*x);
+      Real cz = cos(kz*z), sz = sin(kz*z);
+      Real rho = rho0 + (Agr*ce - Agi*se)*cz;
+      Real ux  = ugx  + (Uxr*ce - Uxi*se)*cz;
+      Real up  = ugp  + (Upr*ce - Upi*se)*cz;
+      Real uz  =      - (Uzr*se + Uzi*ce)*sz;
+      ug(m,IDN,k,j,i) = rho;
+      ug(m,IM1,k,j,i) = rho*ux;
+      ug(m,IM2,k,j,i) = rho*up;   // azimuthal (x2) component
+      ug(m,IM3,k,j,i) = rho*uz;   // vertical (x3) component
+    });
+    particles::Particles *ppar = pmbp->ppart;
+    auto &pr = ppar->prtcl_rdata;
+    auto &pi = ppar->prtcl_idata;
+    const Real ppc = pin->GetOrAddReal("particles", "ppc", 1.0);
+    const int npar1d = static_cast<int>(std::lround(std::sqrt(ppc)));
+    if (npar1d*npar1d != static_cast<int>(std::lround(ppc)) ||
+        pmbp->pdust->smr_transfer_mode != DustSMRTransfer::refinable_cloud) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "3-D streaming test: refinable clouds and <particles>/ppc a perfect square "
+                << "(the x1-x3 sub-lattice of each root cell)" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    const int ppc_int = npar1d*npar1d;
+    const Real lshift = pin->GetOrAddReal("problem", "lattice_shift", 0.0);
+    const Real lshiftz = pin->GetOrAddReal("problem", "lattice_shift_z", 0.0);
+    const bool seed_after = pin->GetOrAddBoolean("problem", "seed_after_split", false);
+    const Real rhop0 = eps*rho0;
+    const auto &lt3 = pmbp->pdust->leaf_traversal3d;
+    const Real hx = lt3.root_dx1, hy = lt3.root_dx2, hz = lt3.root_dx3;
+    cloud_mode_ = true;
+    cloud_root_dx1_ = hx;
+    cloud_root_dx2_ = hz;
+    auto imprint = [&](auto &h, int p, Real x0, Real y0, Real z0) {
+      Real ce = std::cos(kx*x0), se = std::sin(kx*x0);
+      Real cz = std::cos(kz*z0), sz = std::sin(kz*z0);
+      h(IPX,p) = x0 - (Apr/(kx*rhop0))*se*cz;
+      h(IPY,p) = y0;
+      h(IPZ,p) = z0;
+      h(IPX1,p) = h(IPX,p); h(IPY1,p) = y0; h(IPZ1,p) = z0;
+      h(IPVX,p) = vnx + (Vxr*ce - Vxi*se)*cz;
+      h(IPVY,p) = vnp + (Vpr*ce - Vpi*se)*cz;   // azimuthal
+      h(IPVZ,p) =     - (Vzr*se + Vzi*ce)*sz;   // vertical
+      h(IPVX1,p) = h(IPVX,p); h(IPVY1,p) = h(IPVY,p); h(IPVZ1,p) = h(IPVZ,p);
+    };
+    auto &mblev = pmbp->pmb->mb_lev;
+    std::vector<int> first(nmb3 + 1, 0), nr1(nmb3), nr2(nmb3), nr3(nmb3);
+    for (int m=0; m<nmb3; ++m) {
+      const int ratio = 1 << (mblev.h_view(m) - pmy_mesh_->root_level);
+      if ((ind3.nx1 % ratio) != 0 || (ind3.nx2 % ratio) != 0 || (ind3.nx3 % ratio) != 0) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "refinable_cloud lattice requires MeshBlocks that contain whole root cells"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      nr1[m] = ind3.nx1/ratio; nr2[m] = ind3.nx2/ratio; nr3[m] = ind3.nx3/ratio;
+      first[m+1] = first[m] + ppc_int*nr1[m]*nr2[m]*nr3[m];
+    }
+    const int nlattice = first[nmb3];
+    Kokkos::realloc(pr, ppar->nrdata, nlattice);
+    Kokkos::realloc(pi, ppar->nidata, nlattice);
+    auto hr = Kokkos::create_mirror_view(pr);
+    auto hi = Kokkos::create_mirror_view(pi);
+    const Real taus0 = taus;
+    for (int m=0; m<nmb3; ++m) {
+      const auto &size = msz3.h_view(m);
+      for (int q=0; q<first[m+1]-first[m]; ++q) {
+        const int p = first[m] + q;
+        const int c = q/ppc_int, sub = q - c*ppc_int;
+        const int ip = sub % npar1d, kp = sub/npar1d;
+        const int i = c % nr1[m], j = (c/nr1[m]) % nr2[m], kk = c/(nr1[m]*nr2[m]);
+        const Real x0 = size.x1min + (i + lshift + (ip + 0.5)/static_cast<Real>(npar1d))*hx;
+        const Real y0 = size.x2min + (j + 0.5)*hy;
+        const Real z0 = size.x3min + (kk + lshiftz + (kp + 0.5)/static_cast<Real>(npar1d))*hz;
+        hi(PGID,p) = pmbp->gids + m;
+        SetTag(hi, p, static_cast<std::uint64_t>(p)*global_variable::nranks +
+                      global_variable::my_rank);   // unique over ranks
+        hi(PSP,p) = 0;
+        hi(PLEV,p) = 0;
+        for (int col=0; col<ppar->nrdata; ++col) hr(col,p) = 0.0;
+        hr(IPTS,p) = taus0;
+        hr(IPM,p) = eps*rho0*hx*hy*hz/ppc_int;
+        if (seed_after) {
+          hr(IPX,p) = x0; hr(IPY,p) = y0; hr(IPZ,p) = z0;
+          hr(IPX1,p) = x0; hr(IPY1,p) = y0; hr(IPZ1,p) = z0;
+          hr(IPVX,p) = vnx; hr(IPVY,p) = vnp;
+          hr(IPVX1,p) = vnx; hr(IPVY1,p) = vnp;
+        } else {
+          imprint(hr, p, x0, y0, z0);
+        }
+      }
+    }
+    Kokkos::deep_copy(pr, hr);
+    Kokkos::deep_copy(pi, hi);
+    ppar->nprtcl_thispack = nlattice;
+    pmy_mesh_->nprtcl_thisrank = nlattice;
+    pmy_mesh_->nprtcl_eachrank[global_variable::my_rank] = nlattice;
+    pmy_mesh_->nprtcl_total = nlattice;
+#if MPI_PARALLEL_ENABLED
+    if (global_variable::nranks > 1) {
+      MPI_Allgather(&nlattice, 1, MPI_INT, pmy_mesh_->nprtcl_eachrank, 1, MPI_INT, MPI_COMM_WORLD);
+      pmy_mesh_->nprtcl_total = particles::TotalCount(pmy_mesh_->nprtcl_eachrank,
+                                                      global_variable::nranks);
+    }
+#endif
+    pmbp->pdust->EnsureNextTag();
+    pmbp->pdust->SplitToLeaves();
+    if (seed_after) {
+      auto h2 = Kokkos::create_mirror_view_and_copy(HostMemSpace(), ppar->prtcl_rdata);
+      auto i2 = Kokkos::create_mirror_view_and_copy(HostMemSpace(), ppar->prtcl_idata);
+      const auto &msz = pmy_mesh_->mesh_size;
+      const Real len1 = msz.x1max - msz.x1min, len3 = msz.x3max - msz.x3min;
+      for (int p=0; p<ppar->nprtcl_thispack; ++p) {
+        imprint(h2, p, h2(IPX,p), h2(IPY,p), h2(IPZ,p));
+        Real x = h2(IPX,p), y = h2(IPY,p), z = h2(IPZ,p);
+        if (x < msz.x1min) x += len1;
+        if (x >= msz.x1max) x -= len1;
+        if (z < msz.x3min) z += len3;
+        if (z >= msz.x3max) z -= len3;
+        h2(IPX,p) = x; h2(IPX1,p) = x; h2(IPZ,p) = z; h2(IPZ1,p) = z;
+        // several ranks: the block (and rank) from the position below (RouteToOwnerBlocks)
+        if (global_variable::nranks > 1) continue;
+        int owner = -1;
+        for (int m=0; m<nmb3 && owner<0; ++m) {
+          const auto &size = msz3.h_view(m);
+          if (x >= size.x1min && x < size.x1max && y >= size.x2min && y < size.x2max &&
+              z >= size.x3min && z < size.x3max) owner = m;
+        }
+        if (owner < 0) {
+          std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                    << std::endl << "seed_after_split: particle outside every MeshBlock"
+                    << std::endl;
+          std::exit(EXIT_FAILURE);
+        }
+        i2(PGID,p) = pmbp->gids + owner;
+      }
+      Kokkos::deep_copy(ppar->prtcl_rdata, h2);
+      Kokkos::deep_copy(ppar->prtcl_idata, i2);
+      if (global_variable::nranks > 1) pmbp->pdust->ResetPGIDFromPositions("seed_after_split");
+    }
+    long long nroot = nlattice, nsplit = ppar->nprtcl_thispack;
+#if MPI_PARALLEL_ENABLED
+    MPI_Allreduce(MPI_IN_PLACE, &nroot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &nsplit, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    if (global_variable::my_rank == 0) {
+      std::cout << "# refinable_cloud lattice (3-D): " << nroot << " root clouds -> "
+                << nsplit << " particles after the initial split"
+                << (seed_after ? ", seed imprinted after the split" : "") << std::endl;
+    }
+    const Real vmax3 = std::max({fabs(vnx), fabs(vnp), 1.0e-30});
+    ppar->dtnew = std::min({msz3.h_view(0).dx1, msz3.h_view(0).dx2, msz3.h_view(0).dx3})/vmax3;
+    return;
+  }
 
   // initialize gas: NSH background + eigenmode at t=0
   auto &indcs = pmy_mesh_->mb_indcs;
@@ -186,10 +595,12 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   int nx1 = indcs.nx1, nx2 = indcs.nx2;
   auto &u0 = pmbp->phydro->u0;
   auto &mbsize = pmbp->pmb->mb_size;
+  const int nx3g = indcs.nx3;
   par_for("stream_gas", DevExeSpace(),0,(nmb-1),ks,ke,js,je,is,ie,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
     Real x = CellCenterX(i-is, nx1, mbsize.d_view(m).x1min, mbsize.d_view(m).x1max);
-    Real z = CellCenterX(j-js, nx2, mbsize.d_view(m).x2min, mbsize.d_view(m).x2max);
+    Real z = lina3d ? CellCenterX(k-ks, nx3g, mbsize.d_view(m).x3min, mbsize.d_view(m).x3max)
+                    : CellCenterX(j-js, nx2, mbsize.d_view(m).x2min, mbsize.d_view(m).x2max);
     Real ce = cos(kx*x), se = sin(kx*x);
     Real cz = cos(kz*z), sz = sin(kz*z);
     Real rho = rho0 + (Agr*ce - Agi*se)*cz;
@@ -198,9 +609,57 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
     Real uz  =      - (Uzr*se + Uzi*ce)*sz;
     u0(m,IDN,k,j,i) = rho;
     u0(m,IM1,k,j,i) = rho*ux;
-    u0(m,IM2,k,j,i) = rho*uz;   // vertical (x2) component
-    u0(m,IM3,k,j,i) = rho*up;   // azimuthal component
+    u0(m,IM2,k,j,i) = lina3d ? rho*up : rho*uz;   // 2-D: vertical (x2); 3-D: azimuthal
+    u0(m,IM3,k,j,i) = lina3d ? rho*uz : rho*up;
   });
+
+  // Diagnostic prescribed gas: the gas is the analytic
+  // eigenmode at all times, as cell averages over every cell (ghosts included),
+  //   f(x,z,t) = [Re f~ cos(kx x - wR t) - Im f~ sin(kx x - wR t)] e^{st} cos(kz z)
+  // (odd fields with sin(kz z)); products rho*u are formed from the cell averages (the
+  // neglected sub-cell covariance is second order in the perturbation).  The dust is
+  // advanced by the usual PC2 gather and kick against this field and does not act on
+  // the gas (back_reaction = false).  Requires coupling = pc2 and no boost.
+  if (pin->GetOrAddBoolean("problem", "prescribed_gas", false)) {
+    auto *pdust = pmbp->pdust;
+    if (pdust->back_reaction || pdust->coupling != DustCoupling::pc2 || boost != 0.0) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<problem>/prescribed_gas requires <dust>/back_reaction = "
+                << "false, <dust>/coupling = pc2 and boost_vx = 0" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    Real srate = pin->GetReal("problem", "growth_rate");
+    Real wrate = pin->GetReal("problem", "omega_re");
+    int nmb_ = nmb;
+    int is_ = is, js_ = js;
+    auto mbsize_ = mbsize;
+    pdust->prescribed_gas = [=](Real t, DvceArray5D<Real> &u) {
+      Real amp = std::exp(srate*t), phase = wrate*t;
+      int n2 = u.extent_int(2), n3 = u.extent_int(3), n4 = u.extent_int(4);
+      par_for("prescribed_gas", DevExeSpace(), 0, nmb_-1, 0, n2-1, 0, n3-1, 0, n4-1,
+      KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        Real dx = mbsize_.d_view(m).dx1, dz = mbsize_.d_view(m).dx2;
+        Real xc = mbsize_.d_view(m).x1min + (i - is_ + 0.5)*dx;
+        Real zc = mbsize_.d_view(m).x2min + (j - js_ + 0.5)*dz;
+        // cell average of cos/sin(k x + c) = cos/sin(k x_c + c) sin(k dx/2)/(k dx/2)
+        Real fx = sin(0.5*kx*dx)/(0.5*kx*dx), fz = sin(0.5*kz*dz)/(0.5*kz*dz);
+        Real ce = amp*fx*cos(kx*xc - phase), se = amp*fx*sin(kx*xc - phase);
+        Real cz = fz*cos(kz*zc), sz = fz*sin(kz*zc);
+        Real rho = rho0 + (Agr*ce - Agi*se)*cz;
+        Real ux  = ugx  + (Uxr*ce - Uxi*se)*cz;
+        Real up  = ugp  + (Upr*ce - Upi*se)*cz;
+        Real uz  =      - (Uzr*se + Uzi*ce)*sz;
+        u(m,IDN,k,j,i) = rho;
+        u(m,IM1,k,j,i) = rho*ux;
+        u(m,IM2,k,j,i) = rho*uz;
+        u(m,IM3,k,j,i) = rho*up;
+      });
+    };
+    if (global_variable::my_rank == 0) {
+      std::cout << "# streaming_linear: prescribed analytic gas (s = " << srate
+                << ", wR = " << wrate << "), dust back-reaction off" << std::endl;
+    }
+  }
 
   // initialize particles: quiet-start lattice displaced radially to imprint the dust
   // density wave, with velocities = NSH + eigenmode evaluated at the unperturbed
@@ -209,6 +668,8 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   // they are genuinely distinct phase-space samples, not coincident copies.
   particles::Particles *ppar = pmbp->ppart;
   int npart = ppar->nprtcl_thispack;
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
   auto gids = pmbp->gids;
   int npart_permb = npart/nmb;
   int ncells = indcs.nx1*indcs.nx2*indcs.nx3;
@@ -220,111 +681,221 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
               << "(1, 4, 9, 16, ...) for the quiet-start subcell lattice" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  // SMR: with <problem>/lattice_finest the quiet-start lattice is laid out at the
-  // FINEST-level cell size on every MeshBlock (a block one level below the finest carries
-  // 4x the particles at 1/4 the mass), so the finest-kernel deposits are uniform across the
-  // level boundaries and a coarse lattice never drifts into the fine region -- a lattice at
-  // twice the cell spacing is aliased by the fine kernel into an O(1) two-cell comb
-  bool lattice_finest = pin->GetOrAddBoolean("problem","lattice_finest",false) &&
-                        pmy_mesh_->multilevel;
-  DualArray1D<int> lat_r("stream_lat_r", nmb);
-  DualArray1D<int> lat_off("stream_lat_off", nmb+1);
-  lat_off.h_view(0) = 0;
-  for (int m=0; m<nmb; ++m) {
-    int r = (lattice_finest &&
-             (pmbp->pmb->mb_lev.h_view(m) < pmy_mesh_->max_level)) ? 2 : 1;
-    lat_r.h_view(m) = r;
-    lat_off.h_view(m+1) = lat_off.h_view(m) + ppc_int*ncells*r*r;
-  }
-  lat_r.template modify<HostMemSpace>();  lat_r.template sync<DevExeSpace>();
-  lat_off.template modify<HostMemSpace>(); lat_off.template sync<DevExeSpace>();
-  if (lattice_finest) {
-    npart = lat_off.h_view(nmb);
-    Kokkos::realloc(ppar->prtcl_rdata, ppar->nrdata, std::max(npart, 1));
-    Kokkos::realloc(ppar->prtcl_idata, ppar->nidata, std::max(npart, 1));
-    ppar->nprtcl_thispack = npart;
-    Mesh *pm = pmy_mesh_;
-    pm->nprtcl_thisrank = npart;
-#if MPI_PARALLEL_ENABLED
-    MPI_Allgather(&(pm->nprtcl_thisrank), 1, MPI_INT, pm->nprtcl_eachrank, 1, MPI_INT,
-                  MPI_COMM_WORLD);
-#else
-    pm->nprtcl_eachrank[0] = npart;
-#endif
-    pm->nprtcl_total = 0;
-    for (int n=0; n<global_variable::nranks; ++n) {
-      pm->nprtcl_total += pm->nprtcl_eachrank[n];
-    }
-    ppar->CreateParticleTags(pin);
-    if (global_variable::my_rank == 0) {
-      std::cout << "# streaming lattice at the finest-level cell size: " << pm->nprtcl_total
-                << " particles" << std::endl;
-    }
-  }
-  auto &pr = ppar->prtcl_rdata;
-  auto &pi = ppar->prtcl_idata;
-  auto lat_r_ = lat_r.d_view;
-  auto lat_off_ = lat_off.d_view;
   Real ppc = pin->GetOrAddReal("particles","ppc",1.0);
+  // optional radial (and vertical) shift of the quiet-start lattice, in units of the
+  // (root) cell: keeps a lattice held at rest by the boost off the cell faces
+  Real lshift = pin->GetOrAddReal("problem", "lattice_shift", 0.0);
+  Real lshiftz = pin->GetOrAddReal("problem", "lattice_shift_z", 0.0);
   Real rhop0 = eps*rho0;
   Real taus0 = taus;
   int lnx1 = indcs.nx1, lnx2 = indcs.nx2;
-  std::string cold_start = pin->GetOrAddString("problem","cold_start","radial");
-  if (cold_start != "radial" && cold_start != "yj07") {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "<problem>/cold_start must be 'radial' or 'yj07', not '" << cold_start
-              << "'" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
-  const bool yj07 = (cold_start == "yj07");
+
+  // Refinable clouds: the quiet-start lattice is the ROOT lattice everywhere (one
+  // root-level cloud per root cell, ppc sub-lattice inside it), independent of the
+  // local refinement.  Clouds lying inside the fine region are then split by the exact
+  // two-scale rule, exactly as they will be at run time, so the refined lattice is
+  // built by the same rule as the dynamics.  By default every particle keeps its
+  // analytic seed (displacement and velocity) from its parent's lattice site, so a finer
+  // region starts with the seed sampled at the root spacing.  With
+  // <problem>/seed_after_split = true the unperturbed root lattice is split first and
+  // every particle then receives the seed at its own lattice site (diagnostic).
+  cloud_mode_ = (pmbp->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud);
+  if (cloud_mode_) {
+    auto &transfer = pmbp->pdust->cloud_geometry;
+    const bool seed_after = pin->GetOrAddBoolean("problem", "seed_after_split", false);
+    // analytic LinA seed of the particle at lattice site (x0, z0)
+    auto imprint = [&](auto &h, int p, Real x0, Real z0) {
+      Real ce = std::cos(kx*x0), se = std::sin(kx*x0);
+      Real cz = std::cos(kz*z0), sz = std::sin(kz*z0);
+      if (yj07) {
+        Real xi_x, xi_z;
+        yj07_shift(x0, z0, xi_x, xi_z);
+        h(IPX,p) = x0 + xi_x;
+        h(IPY,p) = z0 + xi_z;
+      } else {
+        h(IPX,p) = x0 - (Apr/(kx*rhop0))*se*cz;
+        h(IPY,p) = z0;
+      }
+      h(IPX1,p) = h(IPX,p);
+      h(IPY1,p) = h(IPY,p);
+      h(IPVX,p) = vnx + (Vxr*ce - Vxi*se)*cz;
+      h(IPVY,p) =     - (Vzr*se + Vzi*ce)*sz;
+      h(IPVZ,p) = vnp + (Vpr*ce - Vpi*se)*cz;
+      h(IPVX1,p) = h(IPVX,p);
+      h(IPVY1,p) = h(IPVY,p);
+      h(IPVZ1,p) = h(IPVZ,p);
+    };
+    cloud_root_dx1_ = transfer.root_dx1;
+    cloud_root_dx2_ = transfer.root_dx2;
+    Real hx = transfer.root_dx1, hz = transfer.root_dx2;
+    auto &mblev = pmbp->pmb->mb_lev;
+    std::vector<int> first(nmb + 1, 0);
+    std::vector<int> nroot1(nmb, 0), nroot2(nmb, 0);
+    for (int m=0; m<nmb; ++m) {
+      int ratio = 1 << (mblev.h_view(m) - pmy_mesh_->root_level);
+      if ((lnx1 % ratio) != 0 || (lnx2 % ratio) != 0) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "refinable_cloud lattice requires MeshBlocks that "
+                  << "contain whole root cells" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      nroot1[m] = lnx1/ratio;
+      nroot2[m] = lnx2/ratio;
+      first[m+1] = first[m] + ppc_int*nroot1[m]*nroot2[m];
+    }
+    int nlattice = first[nmb];
+    Kokkos::realloc(pr, ppar->nrdata, nlattice);
+    Kokkos::realloc(pi, ppar->nidata, nlattice);
+    auto hr = Kokkos::create_mirror_view(pr);
+    auto hi = Kokkos::create_mirror_view(pi);
+    for (int m=0; m<nmb; ++m) {
+      const auto &size = mbsize.h_view(m);
+      for (int q=0; q<first[m+1]-first[m]; ++q) {
+        int p = first[m] + q;
+        int c = q/ppc_int;
+        int sub = q - c*ppc_int;
+        int ip = sub % npar1d;
+        int jp = sub / npar1d;
+        int i = c % nroot1[m];
+        int j = c / nroot1[m];
+        Real x0 = size.x1min + (static_cast<Real>(i) + lshift
+                  + (static_cast<Real>(ip) + 0.5)/static_cast<Real>(npar1d))*hx;
+        Real z0 = size.x2min + (static_cast<Real>(j) + lshiftz
+                  + (static_cast<Real>(jp) + 0.5)/static_cast<Real>(npar1d))*hz;
+        hi(PGID,p) = gids + m;
+        // unique over the ranks (one rank: p)
+        SetTag(hi, p, static_cast<std::uint64_t>(p)*global_variable::nranks + global_variable::my_rank);
+        hi(PSP,p) = 0;
+        hi(PLEV,p) = 0;
+        for (int col=0; col<ppar->nrdata; ++col) hr(col,p) = 0.0;
+        hr(IPTS,p) = taus0;
+        hr(IPM,p) = eps*rho0*hx*hz/ppc;
+        if (seed_after) {   // unperturbed lattice; the seed is imprinted after the split
+          hr(IPX,p) = x0;
+          hr(IPY,p) = z0;
+          hr(IPX1,p) = x0;
+          hr(IPY1,p) = z0;
+          hr(IPVX,p) = vnx;
+          hr(IPVZ,p) = vnp;
+          hr(IPVX1,p) = vnx;
+          hr(IPVZ1,p) = vnp;
+        } else {
+          imprint(hr, p, x0, z0);
+        }
+      }
+    }
+    Kokkos::deep_copy(pr, hr);
+    Kokkos::deep_copy(pi, hi);
+    ppar->nprtcl_thispack = nlattice;
+    pmy_mesh_->nprtcl_thisrank = nlattice;
+    pmy_mesh_->nprtcl_eachrank[global_variable::my_rank] = nlattice;
+    pmy_mesh_->nprtcl_total = nlattice;
+    {
+      // one pass per refinement level: children of the first pass may lie inside a
+      // still finer region (the tag counter is set collectively first)
+      pmbp->pdust->EnsureNextTag();
+      pmbp->pdust->SplitToLeaves();
+    }
+    if (seed_after) {
+      auto h2 = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pr);
+      auto i2 = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pi);
+      const auto &msz = pmy_mesh_->mesh_size;
+      const Real len1 = msz.x1max - msz.x1min, len2 = msz.x2max - msz.x2min;
+      for (int p=0; p<ppar->nprtcl_thispack; ++p) {
+        imprint(h2, p, h2(IPX,p), h2(IPY,p));
+        Real x = h2(IPX,p), z = h2(IPY,p);
+        if (x < msz.x1min) x += len1;
+        if (x >= msz.x1max) x -= len1;
+        h2(IPX,p) = x;
+        h2(IPX1,p) = x;
+        // a sub-lattice with lattice_shift_z < 0 can start below the box (ppc = 25 with
+        // lattice_shift_z = -0.125 puts its first sub-row at z < x2min)
+        if (z < msz.x2min) z += len2;
+        if (z >= msz.x2max) z -= len2;
+        h2(IPY,p) = z;
+        h2(IPY1,p) = z;
+        int owner = -1;
+        for (int m=0; m<nmb && owner<0; ++m) {
+          const auto &size = mbsize.h_view(m);
+          if (x >= size.x1min && x < size.x1max && z >= size.x2min && z < size.x2max) {
+            owner = m;
+          }
+        }
+        if (owner < 0) {
+          // several ranks: a piece in another rank's block keeps its block;
+          // the cloud migration of the first cycle moves it
+          if (global_variable::nranks > 1) continue;
+          std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                    << std::endl << "seed_after_split: particle outside every MeshBlock"
+                    << std::endl;
+          std::exit(EXIT_FAILURE);
+        }
+        i2(PGID,p) = gids + owner;
+      }
+      Kokkos::deep_copy(pr, h2);
+      Kokkos::deep_copy(pi, i2);
+    }
+    if (global_variable::my_rank == 0) {
+      std::cout << "# refinable_cloud lattice: " << nlattice << " root clouds -> "
+                << ppar->nprtcl_thispack << " particles after the initial split"
+                << (seed_after ? ", seed imprinted after the split" : "") << std::endl;
+    }
+  } else {
+  int nrdata = ppar->nrdata;
   par_for("stream_part", DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
-    int m = 0;
-    for (int mm=0; mm<nmb; ++mm) {if (p >= lat_off_(mm)) {m = mm;}}
-    const int r = lat_r_(m);
+    int m = p/npart_permb;
+    if (m > (nmb-1)) {m = nmb-1;}
     pi(PGID,p) = gids + m;
-    int q = p - lat_off_(m);
+    int q = p - m*npart_permb;
     int c = q/ppc_int;
     int sub = q - c*ppc_int;
     int ip = sub % npar1d;
     int jp = sub / npar1d;
-    int i = c % (r*lnx1);
-    int j = (c/(r*lnx1)) % (r*lnx2);
-    Real dx1 = mbsize.d_view(m).dx1/static_cast<Real>(r);
-    Real dx2 = mbsize.d_view(m).dx2/static_cast<Real>(r);
+    int i = c % lnx1;
+    int j = (c/lnx1) % lnx2;
+    int k = c/(lnx1*lnx2);   // (3-D) the vertical index; the sub-lattice is in x1-x3
+    Real dx1 = mbsize.d_view(m).dx1;
+    Real dx2 = mbsize.d_view(m).dx2;
     // subcell quiet-start position: cell left edge + (ip+1/2) dx/Npar
-    Real x0 = mbsize.d_view(m).x1min + (static_cast<Real>(i)
+    Real x0 = mbsize.d_view(m).x1min + (static_cast<Real>(i) + lshift
               + (static_cast<Real>(ip) + 0.5)/static_cast<Real>(npar1d))*dx1;
-    Real z0 = mbsize.d_view(m).x2min + (static_cast<Real>(j)
+    Real z0 = mbsize.d_view(m).x2min + (static_cast<Real>(j) + lshiftz
               + (static_cast<Real>(jp) + 0.5)/static_cast<Real>(npar1d))*dx2;
+    Real y0 = 0.0;
+    if (lina3d) {
+      y0 = mbsize.d_view(m).x2min + (static_cast<Real>(j) + 0.5)*dx2;
+      z0 = mbsize.d_view(m).x3min + (static_cast<Real>(k) + lshiftz
+           + (static_cast<Real>(jp) + 0.5)/static_cast<Real>(npar1d))*mbsize.d_view(m).dx3;
+    }
     Real ce = cos(kx*x0), se = sin(kx*x0);
     Real cz = cos(kz*z0), sz = sin(kz*z0);
+    Real zs = z0;
     if (yj07) {
-      // YJ07 App. C: cos(kx x) cos(kz z) = [cos(k+.x) + cos(k-.x)]/2, k+- = (kx, +-kz);
-      // each plane wave of relative amplitude a = A/2 is seeded by
-      //   xi = -(k/k^2) a sin(k.x0) + (k/(2 k^2)) a^2 sin(2 k.x0)       (eqs. C2, C6)
-      Real a = 0.5*Apr/rhop0, k2 = kx*kx + kz*kz;
-      Real php = kx*x0 + kz*z0, phm = kx*x0 - kz*z0;
-      Real s1p = sin(php), s1m = sin(phm), s2p = sin(2.0*php), s2m = sin(2.0*phm);
-      Real c1 = a/k2, c2 = 0.5*a*a/k2;
-      pr(IPX,p) = x0 + kx*(-c1*(s1p + s1m) + c2*(s2p + s2m));
-      pr(IPY,p) = z0 + kz*(-c1*(s1p - s1m) + c2*(s2p - s2m));
+      Real xi_x, xi_z;
+      yj07_shift(x0, z0, xi_x, xi_z);
+      pr(IPX,p) = x0 + xi_x;
+      zs = z0 + xi_z;
     } else {
       // radial displacement imprinting drho_p = Apr*cos(kx x)*cos(kz z)
       pr(IPX,p) = x0 - (Apr/(kx*rhop0))*se*cz;
-      pr(IPY,p) = z0;
     }
-    pr(IPZ,p) = 0.0;
+    pr(IPY,p) = lina3d ? y0 : zs;
+    pr(IPZ,p) = lina3d ? zs : 0.0;
     pi(PSP,p) = 0;
+    pi(PLEV,p) = 0;
     pr(IPTS,p) = taus0;
-    Real vol = dx1*dx2;   // the lattice cell (the block cell, or 1/4 of it)
+    Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+    if (lina3d) vol *= mbsize.d_view(m).dx3;
     pr(IPM,p) = eps*rho0*vol/ppc;
     pr(IPVX,p) = vnx + (Vxr*ce - Vxi*se)*cz;
-    pr(IPVY,p) =     - (Vzr*se + Vzi*ce)*sz;   // vertical (x2) component
-    pr(IPVZ,p) = vnp + (Vpr*ce - Vpi*se)*cz;   // azimuthal component
+    const Real vvert = -(Vzr*se + Vzi*ce)*sz, vazim = vnp + (Vpr*ce - Vpi*se)*cz;
+    pr(IPVY,p) = lina3d ? vazim : vvert;   // 2-D: vertical (x2); 3-D: azimuthal (x2)
+    pr(IPVZ,p) = lina3d ? vvert : vazim;
     pr(IPRX,p) = 0.0;
     pr(IPRY,p) = 0.0;
     pr(IPRZ,p) = 0.0;
   });
+  }
 
   // particle timestep from drift speeds (perturbations are negligible)
   Real vmax = std::max({fabs(vnx), fabs(vnp), 1.0e-30});
@@ -339,71 +910,87 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
 
 //----------------------------------------------------------------------------------------
 //! \fn void StreamingLinearHistory()
-//! \brief User history: complex Fourier projections onto the seeded (kx,kz) mode, and
-//! the peak amplitude of every perturbed field.
-//!
-//! Columns 0-5: Re/Im of  sum_p m_p e^{-i kx x_p} cos(kz z_p)  (particle mass
-//! distribution), of  sum_cells (rho_g - rho0) e^{-i kx x} cos(kz z) * Vcell, and of the
-//! same projection of the gas radial momentum.  |projection| grows as e^{st}; this is the
-//! mode-selective measure, which rejects the grid-scale sideband.
-//!
-//! Columns 6-13: the maxima over the box of |perturbation| in the eight fields, the twin
-//! of Athena (C)'s OutputModeAmplitude (streaming2d_single.c, the "amp" .dat file):
-//!   dg_max, dp_max      max |rho_g - rho0|, max |rho_p - eps*rho0|
-//!   dugx_max, dvpx_max  max |u_gx - u_NSH,x|, max |v_px - v_NSH,x|   (radial)
-//!   dugy_max, dvpy_max  max |u_gy - u_NSH,y|, max |v_py - v_NSH,y|   (AZIMUTHAL)
-//!   ugz_max, vpz_max    max |u_gz|, max |v_pz|                       (vertical, NSH = 0)
-//! The x/y/z of these labels is the shearing-box convention of Athena's .dat file --
-//! x radial, y AZIMUTHAL, z vertical -- so the columns compare letter-for-letter with it.
-//! Note that this is not the array convention of the 2D r-z geometry, where the azimuthal
-//! velocity is the third component (IM3/IPVZ) and x2/IM2/IPVY is the vertical one; nor is
-//! it the naming of this generator's own eigenvector inputs, where the azimuthal
-//! amplitudes are dugp_* and dvpp_* and the vertical ones dugz_* and dvpz_*.  The
-//! correspondence is: dugy_max <-> dugp_re/im, ugz_max <-> dugz_re/im.
-//! For the even/odd eigenfunctions each maximum is |f~| of that field at t = 0, so the
-//! columns can be compared directly with the eigenvector, and their growth is a second,
-//! mode-agnostic estimate of s.  Unlike the projections these are NOT mode-selective:
-//! once a grid-scale sideband appears it dominates the maxima first (that is precisely
-//! the contrast the Athena runs used to diagnose it).  The gas maxima are over cells; the
-//! particle velocity maxima are over the particles themselves (Athena takes them from the
-//! deposited grid fields, which are lower by the TSC smoothing factor ~(k dx)^2/4, a few
-//! tenths of a percent at these resolutions), and the dust density from the module's own
-//! TSC deposit, as Athena's is.
-//!
-//! NOTE ON THE REDUCTION: the history framework MPI_SUMs every column over ranks, so the
-//! max columns are reduced here with MPI_MAX and then divided by the rank count, which
-//! that sum undoes.
+//! \brief User history: complex Fourier projections onto the seeded (kx,kz) mode.
+//! Records Re/Im of  sum_p m_p e^{-i kx x_p} cos(kz z_p)   (particle mass distribution)
+//! and of  sum_cells (rho_g - rho0) e^{-i kx x} cos(kz z) * Vcell  and the same
+//! projection of the gas radial momentum. |projection| grows as e^{st}.
 
 void StreamingLinearHistory(HistoryData *pdata, Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   particles::Particles *ppar = pmbp->ppart;
-  pdata->nhist = 14;
+  // the peak-amplitude columns 6-13: 2-D point particles only
+  const bool peaks = !pm->three_d && !cloud_mode_;
+  pdata->nhist = peaks ? 14 : 6;
   pdata->label[0] = "rhop_re";
   pdata->label[1] = "rhop_im";
   pdata->label[2] = "rhog_re";
   pdata->label[3] = "rhog_im";
   pdata->label[4] = "mgx_re";
   pdata->label[5] = "mgx_im";
-  pdata->label[6] = "dg_max";
-  pdata->label[7] = "dp_max";
-  pdata->label[8] = "dugx_max";
-  pdata->label[9] = "dvpx_max";
-  pdata->label[10] = "dugy_max";
-  pdata->label[11] = "dvpy_max";
-  pdata->label[12] = "ugz_max";
-  pdata->label[13] = "vpz_max";
+  if (peaks) {
+    pdata->label[6] = "dg_max";
+    pdata->label[7] = "dp_max";
+    pdata->label[8] = "dugx_max";
+    pdata->label[9] = "dvpx_max";
+    pdata->label[10] = "dugy_max";
+    pdata->label[11] = "dvpy_max";
+    pdata->label[12] = "ugz_max";
+    pdata->label[13] = "vpz_max";
+  }
 
   Real kx = kx_, kz = kz_, rho0 = rho0_;
 
   // particle projection
   auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
   int npart = ppar->nprtcl_thispack;
+  bool cloud = cloud_mode_;
+  Real hx = cloud_root_dx1_, hz = cloud_root_dx2_;
   Real pre = 0.0, pim = 0.0;
+  const bool h3d = pm->three_d;   // the vertical direction is x3 in 3-D
   Kokkos::parallel_reduce("stream_hp",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
   KOKKOS_LAMBDA(const int &p, Real &re_, Real &im_) {
-    Real w = pr(IPM,p)*cos(kz*pr(IPY,p));
-    re_ += w*cos(kx*pr(IPX,p));
-    im_ -= w*sin(kx*pr(IPX,p));
+    Real w = pr(IPM,p)*cos(kz*(h3d ? pr(IPZ,p) : pr(IPY,p)));
+    int lobe1 = 0;
+    Real cxr = 0.0, cxi = 0.0;
+    if (cloud) {
+      // hat cloud of half-width ell: Fourier transform sinc^2(k ell/2) per direction;
+      // a transition cloud adds 1/3 of its hat displaced by -/+ ell
+      int code = pi(PLEV,p);
+      Real scale = 1.0/static_cast<Real>(1 << CloudGeometry::CloudLevel(code));
+      Real ax = 0.5*kx*hx*scale, az = 0.5*kz*hz*scale;
+      Real sx = (ax == 0.0) ? 1.0 : sin(ax)/ax;
+      Real sz = (az == 0.0) ? 1.0 : sin(az)/az;
+      int l1 = CloudGeometry::CloudLobe1(code);
+      int l2 = CloudGeometry::CloudLobe2(code);
+      // (lobe 3, both edge children attached: 1/2 at the particle, 1/4 at -/+ ell)
+      if (l2 == 3) {
+        Real d = hz*scale, z = pr(IPY,p);
+        w = pr(IPM,p)*(0.5*cos(kz*z) + 0.25*cos(kz*(z - d)) + 0.25*cos(kz*(z + d)));
+      } else if (l2) {
+        Real d = ((l2 == 1) ? -hz : hz)*scale;
+        w = pr(IPM,p)*((2.0/3.0)*cos(kz*pr(IPY,p)) + (1.0/3.0)*cos(kz*(pr(IPY,p) + d)));
+      }
+      if (l1 == 3) {
+        Real d = hx*scale, x = pr(IPX,p);
+        cxr = 0.5*cos(kx*x) + 0.25*cos(kx*(x - d)) + 0.25*cos(kx*(x + d));
+        cxi = 0.5*sin(kx*x) + 0.25*sin(kx*(x - d)) + 0.25*sin(kx*(x + d));
+        lobe1 = l1;
+      } else if (l1) {
+        Real d = ((l1 == 1) ? -hx : hx)*scale;
+        cxr = (2.0/3.0)*cos(kx*pr(IPX,p)) + (1.0/3.0)*cos(kx*(pr(IPX,p) + d));
+        cxi = (2.0/3.0)*sin(kx*pr(IPX,p)) + (1.0/3.0)*sin(kx*(pr(IPX,p) + d));
+        lobe1 = l1;
+      }
+      w *= SQR(sx)*SQR(sz);
+    }
+    if (lobe1) {
+      re_ += w*cxr;
+      im_ -= w*cxi;
+    } else {
+      re_ += w*cos(kx*pr(IPX,p));
+      im_ -= w*sin(kx*pr(IPX,p));
+    }
   }, Kokkos::Sum<Real>(pre), Kokkos::Sum<Real>(pim));
   pdata->hdata[0] = pre;
   pdata->hdata[1] = pim;
@@ -429,8 +1016,10 @@ void StreamingLinearHistory(HistoryData *pdata, Mesh *pm) {
     k += ks;
     j += js;
     Real x = CellCenterX(i-is, nx1, mbsize.d_view(m).x1min, mbsize.d_view(m).x1max);
-    Real z = CellCenterX(j-js, nx2, mbsize.d_view(m).x2min, mbsize.d_view(m).x2max);
+    Real z = h3d ? CellCenterX(k-ks, nx3, mbsize.d_view(m).x3min, mbsize.d_view(m).x3max)
+                 : CellCenterX(j-js, nx2, mbsize.d_view(m).x2min, mbsize.d_view(m).x2max);
     Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+    if (h3d) vol *= mbsize.d_view(m).dx3;
     Real wc = vol*cos(kz*z);
     Real drho = u0(m,IDN,k,j,i) - rho0;
     gr_ += drho*wc*cos(kx*x);
@@ -444,46 +1033,195 @@ void StreamingLinearHistory(HistoryData *pdata, Mesh *pm) {
   pdata->hdata[4] = mre;
   pdata->hdata[5] = mim;
 
-  // ---- peak perturbation amplitudes (the Athena "amp" .dat columns) ----------------
-  // the dust density is the module's own TSC deposit with its ghost exchange; nothing
-  // else fills it in a gravity-free run, so assemble it here (collective, and cheap at
-  // the history cadence: one deposit per output, not per cycle)
-  pmbp->pdust->AssembleDustDensityNow();
-  auto &rhop = pmbp->pdust->rho_dust;
-  Real ugx0 = ugx_, ugp0 = ugp_, rhop0 = rhop0_;
-  Real dgm = 0.0, dpm = 0.0, uxm = 0.0, upm = 0.0, uzm = 0.0;
-  Kokkos::parallel_reduce("stream_hmax",Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),
-  KOKKOS_LAMBDA(const int &idx, Real &dg_, Real &dp_, Real &ux_, Real &up_, Real &uz_) {
-    int m = (idx)/nkji;
-    int k = (idx - m*nkji)/nji;
-    int j = (idx - m*nkji - k*nji)/nx1;
-    int i = (idx - m*nkji - k*nji - j*nx1) + is;
-    k += ks;
-    j += js;
-    Real d = u0(m,IDN,k,j,i);
-    dg_ = fmax(dg_, fabs(d - rho0));
-    dp_ = fmax(dp_, fabs(rhop(m,0,k,j,i) - rhop0));
-    ux_ = fmax(ux_, fabs(u0(m,IM1,k,j,i)/d - ugx0));      // radial
-    up_ = fmax(up_, fabs(u0(m,IM3,k,j,i)/d - ugp0));      // azimuthal (r-z: IM3)
-    uz_ = fmax(uz_, fabs(u0(m,IM2,k,j,i)/d));             // vertical (NSH value 0)
-  }, Kokkos::Max<Real>(dgm), Kokkos::Max<Real>(dpm), Kokkos::Max<Real>(uxm),
-     Kokkos::Max<Real>(upm), Kokkos::Max<Real>(uzm));
-
-  Real vnx0 = vnx_, vnp0 = vnp_;
-  Real wxm = 0.0, wpm = 0.0, wzm = 0.0;
-  Kokkos::parallel_reduce("stream_hpmax",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
-  KOKKOS_LAMBDA(const int &p, Real &wx_, Real &wp_, Real &wz_) {
-    wx_ = fmax(wx_, fabs(pr(IPVX,p) - vnx0));             // radial
-    wp_ = fmax(wp_, fabs(pr(IPVZ,p) - vnp0));             // azimuthal (r-z: IPVZ)
-    wz_ = fmax(wz_, fabs(pr(IPVY,p)));                    // vertical (NSH value 0)
-  }, Kokkos::Max<Real>(wxm), Kokkos::Max<Real>(wpm), Kokkos::Max<Real>(wzm));
-
-  Real mx[8] = {dgm, dpm, uxm, wxm, upm, wpm, uzm, wzm};
+  // ---- peak perturbation amplitudes (the Athena (C) "amp" .dat columns) --------------
+  // max over the box of |perturbation| of the eight fields, the twin of Athena (C)'s
+  // OutputModeAmplitude (streaming2d_single.c); x radial, y AZIMUTHAL, z vertical as in
+  // Athena's .dat (dugy_max <-> dugp_re/im, ugz_max <-> dugz_re/im).  At t = 0 each is |f~|
+  // of that field; NOT mode-selective (a grid-scale sideband dominates them first).  The
+  // dust density is the module's own deposit (AssembleDustDensityNow: collective, once per
+  // history output).  The framework MPI_SUMs every column, so the maxima are reduced with
+  // MPI_MAX and pre-divided by the rank count.
+  if (peaks) {
+    pmbp->pdust->AssembleDustDensityNow();
+    auto &rhop = pmbp->pdust->rho_dust;
+    Real ugx0 = ugx_, ugp0 = ugp_, rhop0 = rhop0_;
+    Real dgm = 0.0, dpm = 0.0, uxm = 0.0, upm = 0.0, uzm = 0.0;
+    Kokkos::parallel_reduce("stream_hmax",Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),
+    KOKKOS_LAMBDA(const int &idx, Real &dg_, Real &dp_, Real &ux_, Real &up_, Real &uz_) {
+      int m = (idx)/nkji;
+      int k = (idx - m*nkji)/nji;
+      int j = (idx - m*nkji - k*nji)/nx1;
+      int i = (idx - m*nkji - k*nji - j*nx1) + is;
+      k += ks;
+      j += js;
+      Real d = u0(m,IDN,k,j,i);
+      dg_ = fmax(dg_, fabs(d - rho0));
+      dp_ = fmax(dp_, fabs(rhop(m,0,k,j,i) - rhop0));
+      ux_ = fmax(ux_, fabs(u0(m,IM1,k,j,i)/d - ugx0));      // radial
+      up_ = fmax(up_, fabs(u0(m,IM3,k,j,i)/d - ugp0));      // azimuthal (r-z: IM3)
+      uz_ = fmax(uz_, fabs(u0(m,IM2,k,j,i)/d));             // vertical (NSH value 0)
+    }, Kokkos::Max<Real>(dgm), Kokkos::Max<Real>(dpm), Kokkos::Max<Real>(uxm),
+       Kokkos::Max<Real>(upm), Kokkos::Max<Real>(uzm));
+    Real vnx0 = vnx_, vnp0 = vnp_;
+    Real wxm = 0.0, wpm = 0.0, wzm = 0.0;
+    Kokkos::parallel_reduce("stream_hpmax",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
+    KOKKOS_LAMBDA(const int &p, Real &wx_, Real &wp_, Real &wz_) {
+      wx_ = fmax(wx_, fabs(pr(IPVX,p) - vnx0));             // radial
+      wp_ = fmax(wp_, fabs(pr(IPVZ,p) - vnp0));             // azimuthal (r-z: IPVZ)
+      wz_ = fmax(wz_, fabs(pr(IPVY,p)));                    // vertical (NSH value 0)
+    }, Kokkos::Max<Real>(wxm), Kokkos::Max<Real>(wpm), Kokkos::Max<Real>(wzm));
+    Real mx[8] = {dgm, dpm, uxm, wxm, upm, wpm, uzm, wzm};
 #if MPI_PARALLEL_ENABLED
-  MPI_Allreduce(MPI_IN_PLACE, mx, 8, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, mx, 8, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
 #endif
-  // the framework sums these over ranks; pre-divide so the sum returns the maximum
-  Real rnorm = 1.0/static_cast<Real>(global_variable::nranks);
-  for (int n=0; n<8; ++n) {pdata->hdata[6+n] = mx[n]*rnorm;}
+    Real rnorm = 1.0/static_cast<Real>(global_variable::nranks);
+    for (int n=0; n<8; ++n) {pdata->hdata[6+n] = mx[n]*rnorm;}
+  }
+  if (snapshots_) {
+    const bool due = (snapshot_calls_++ % snapshot_every_) == 0;
+    if (lina_pin_ != nullptr) lina_pin_->SetInteger("problem", "rst_snapshot_calls", snapshot_calls_);
+    if (due) WriteStreamingSnapshot(pm);
+  }
   return;
 }
+
+//----------------------------------------------------------------------------------------
+//! \fn void StreamingLinearHistory3D()
+//! \brief StreamingLinearHistory in 3-D (the mode in x1-x3; x3 = vertical): the same
+//! projections, summed over x2; the cloud's Fourier factor along x1 and x3 (lobes 1 and 3), its
+//! x2 shape integrates out (k_y = 0).
+
+void StreamingLinearHistory3D(HistoryData *pdata, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  particles::Particles *ppar = pmbp->ppart;
+  pdata->nhist = 6;
+  pdata->label[0] = "rhop_re";
+  pdata->label[1] = "rhop_im";
+  pdata->label[2] = "rhog_re";
+  pdata->label[3] = "rhog_im";
+  pdata->label[4] = "mgx_re";
+  pdata->label[5] = "mgx_im";
+  const Real kx = kx_, kz = kz_, rho0 = rho0_;
+  auto &pr = ppar->prtcl_rdata;
+  auto &pi = ppar->prtcl_idata;
+  const int npart = ppar->nprtcl_thispack;
+  const Real hx = cloud_root_dx1_, hz = cloud_root_dx2_;
+  Real pre = 0.0, pim = 0.0;
+  Kokkos::parallel_reduce("stream_hp3d",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
+  KOKKOS_LAMBDA(const int &p, Real &re_, Real &im_) {
+    using T = CloudGeometry;
+    const int code = pi(PLEV,p);
+    const Real scale = 1.0/static_cast<Real>(1 << T::CloudLevel(code));
+    const Real ax = 0.5*kx*hx*scale, az = 0.5*kz*hz*scale;
+    const Real sx = (ax == 0.0) ? 1.0 : sin(ax)/ax;
+    const Real sz = (az == 0.0) ? 1.0 : sin(az)/az;
+    const int l1 = T::CloudLobe1(code), l3 = T::CloudLobe3(code);
+    const Real x = pr(IPX,p), z = pr(IPZ,p);
+    Real w = pr(IPM,p)*cos(kz*z);
+    if (l3 == 3) {
+      const Real d = hz*scale;
+      w = pr(IPM,p)*(0.5*cos(kz*z) + 0.25*cos(kz*(z - d)) + 0.25*cos(kz*(z + d)));
+    } else if (l3) {
+      const Real d = ((l3 == 1) ? -hz : hz)*scale;
+      w = pr(IPM,p)*((2.0/3.0)*cos(kz*z) + (1.0/3.0)*cos(kz*(z + d)));
+    }
+    Real cxr = cos(kx*x), cxi = sin(kx*x);
+    if (l1 == 3) {
+      const Real d = hx*scale;
+      cxr = 0.5*cos(kx*x) + 0.25*cos(kx*(x - d)) + 0.25*cos(kx*(x + d));
+      cxi = 0.5*sin(kx*x) + 0.25*sin(kx*(x - d)) + 0.25*sin(kx*(x + d));
+    } else if (l1) {
+      const Real d = ((l1 == 1) ? -hx : hx)*scale;
+      cxr = (2.0/3.0)*cos(kx*x) + (1.0/3.0)*cos(kx*(x + d));
+      cxi = (2.0/3.0)*sin(kx*x) + (1.0/3.0)*sin(kx*(x + d));
+    }
+    w *= SQR(sx)*SQR(sz);
+    re_ += w*cxr;
+    im_ -= w*cxi;
+  }, Kokkos::Sum<Real>(pre), Kokkos::Sum<Real>(pim));
+  pdata->hdata[0] = pre;
+  pdata->hdata[1] = pim;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nkji = nx3*nx2*nx1, nji = nx2*nx1;
+  const int nmkji = pmbp->nmb_thispack*nkji;
+  auto &u0 = pmbp->phydro->u0;
+  auto &mbsize = pmbp->pmb->mb_size;
+  Real gre = 0.0, gim = 0.0, mre = 0.0, mim = 0.0;
+  Kokkos::parallel_reduce("stream_hg3d",Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),
+  KOKKOS_LAMBDA(const int &idx, Real &gr_, Real &gi_, Real &mr_, Real &mi_) {
+    const int m = idx/nkji;
+    int k = (idx - m*nkji)/nji;
+    int j = (idx - m*nkji - k*nji)/nx1;
+    const int i = (idx - m*nkji - k*nji - j*nx1) + is;
+    k += ks;
+    j += js;
+    const Real x = CellCenterX(i-is, nx1, mbsize.d_view(m).x1min, mbsize.d_view(m).x1max);
+    const Real z = CellCenterX(k-ks, nx3, mbsize.d_view(m).x3min, mbsize.d_view(m).x3max);
+    const Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2*mbsize.d_view(m).dx3;
+    const Real wc = vol*cos(kz*z);
+    const Real drho = u0(m,IDN,k,j,i) - rho0;
+    gr_ += drho*wc*cos(kx*x);
+    gi_ -= drho*wc*sin(kx*x);
+    mr_ += u0(m,IM1,k,j,i)*wc*cos(kx*x);
+    mi_ -= u0(m,IM1,k,j,i)*wc*sin(kx*x);
+  }, Kokkos::Sum<Real>(gre), Kokkos::Sum<Real>(gim),
+     Kokkos::Sum<Real>(mre), Kokkos::Sum<Real>(mim));
+  pdata->hdata[2] = gre;
+  pdata->hdata[3] = gim;
+  pdata->hdata[4] = mre;
+  pdata->hdata[5] = mim;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void StreamingKx0Filter()
+//! \brief Diagnostic user source: remove the z-dependent k_x = 0 component of
+//! the gas radial momentum, i.e. per row of the finest virtual grid the x-average of m_x
+//! minus its domain mean (the NSH background, uniform, and every k_x != 0 mode are kept);
+//! with <problem>/kx0_filter_phi the same for the azimuthal momentum; from
+//! <problem>/kx0_filter_tstart on.
+//! A coarse cell covering several finest rows takes the mean of their corrections.
+void StreamingKx0Filter(Mesh *pm, const Real bdt) {
+  (void) bdt;
+  if (pm->time < kx0_filter_tstart) return;
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &u0 = pmbp->phydro->u0;
+  auto &size = pmbp->pmb->mb_size;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int nmb = pmbp->nmb_thispack;
+  const auto &t = pmbp->pdust->cloud_geometry;
+  const int nf2 = t.nfine2;
+  const Real fd2 = t.fine_dx2, x2min = t.x2min;
+  const Real len1 = pm->mesh_size.x1max - pm->mesh_size.x1min;
+  for (int n : {static_cast<int>(IM1), static_cast<int>(IM3)}) {
+    if (n == IM3 && !kx0_filter_phi) continue;
+    DvceArray1D<Real> row("kx0_row", nf2);
+    Kokkos::parallel_for("kx0_sum", Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(),
+        {0, js, is}, {nmb, je + 1, ie + 1}), KOKKOS_LAMBDA(const int m, const int j, const int i) {
+      const Real dx = size.d_view(m).dx1, dz = size.d_view(m).dx2;
+      const Real z0 = size.d_view(m).x2min + (j - js)*dz;
+      const int r = static_cast<int>(Kokkos::round(dz/fd2));
+      const int j0 = static_cast<int>(Kokkos::round((z0 - x2min)/fd2));
+      for (int q=0; q<r; ++q) Kokkos::atomic_add(&row(j0 + q), u0(m,n,0,j,i)*dx/len1);
+    });
+    Real mean = 0.0;
+    Kokkos::parallel_reduce("kx0_mean", Kokkos::RangePolicy<>(DevExeSpace(), 0, nf2),
+    KOKKOS_LAMBDA(const int k, Real &sum) {sum += row(k);}, mean);
+    mean /= static_cast<Real>(nf2);
+    Kokkos::parallel_for("kx0_apply", Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(),
+        {0, js, is}, {nmb, je + 1, ie + 1}), KOKKOS_LAMBDA(const int m, const int j, const int i) {
+      const Real dz = size.d_view(m).dx2;
+      const Real z0 = size.d_view(m).x2min + (j - js)*dz;
+      const int r = static_cast<int>(Kokkos::round(dz/fd2));
+      const int j0 = static_cast<int>(Kokkos::round((z0 - x2min)/fd2));
+      Real c = 0.0;
+      for (int q=0; q<r; ++q) c += row(j0 + q) - mean;
+      u0(m,n,0,j,i) -= c/static_cast<Real>(r);
+    });
+  }
+}
+
+
+

@@ -53,6 +53,14 @@ class MeshRefinement {
   int ncyc_check_amr;        // # of cycles between checking mesh for ref/derefinement
   int refinement_interval;   // # of cycles between allowing successive ref/derefinement
   bool prolong_prims;        // flag to enable prolongation of primitive vars
+  // physical boundary values on the coarse arrays before the ghost
+  // prolongation (<mesh_refinement>/coarse_physical_bcs, default true; false = AthenaK before)
+  bool coarse_physical_bcs = true;
+  // <mesh_refinement>/prolong_amplitude_eps (diagnostic; default 0 = off):
+  // amplitude-aware central/MC blend for the hydro ghost-zone prolongation (static,
+  // isothermal); switch counters, see ProlongCCAmplitudeAware
+  Real prolong_amp_eps = 0.0;
+  DvceArray1D<int64_t> prolong_amp_count;
   RefinementCriteria* pmrc=nullptr;   // object to control various refinement criteria
 
   // following 2x Views are dimensioned [nmb_total]
@@ -100,6 +108,29 @@ class MeshRefinement {
   void CheckForRefinement(MeshBlockPack* pmbp);
   void AdaptiveMeshRefinement(Driver *pdrive, ParameterInput *pin);
   void UpdateMeshBlockTree(int &nnew, int &ndel);
+  // levels across the shear-periodic x1 faces with AMR (at most one level,
+  // whatever the refinement criteria and with or without dust): the flags of this rank's
+  // blocks after all criteria (ShearFaceLevelLimit), the tree after its refinement and 2:1
+  // balance (ShearFaceTreeRefine), each derefinement (ShearFaceDerefineOK), and a check of
+  // every new mesh (CheckShearFaceLevels)
+  void ShearFaceLevelLimit(MeshBlockPack* pmbp);
+  int ShearFaceTreeRefine(int &nnew);
+  bool ShearFaceDerefineOK(const LogicalLocation &parent);
+  void CheckShearFaceLevels(const double twin = -1.0);
+  // the same rule for static meshes, for every shear offset: the face blocks of a new tree are
+  // refined until it holds (BuildTreeFromScratch), a restart whose mesh breaks it stops
+  // (BuildTreeFromRestart); one line on rank 0
+  static void ShearFaceStaticTree(Mesh *pm);
+  static void ShearFaceStaticCheck(Mesh *pm);
+  bool test_shear_face_check = false;   // <mesh_refinement>/test_shear_face_check (tests only)
+  // the time until which the shear-face rule holds on the current mesh; between the mesh checks
+  // a check of that rule alone runs when the next step could pass it.  shear_twin: the window of
+  // the check of this cycle (ShearWindow at a mesh check, 2 dt between them)
+  double shear_checked_until = -1.0e300;
+  double shear_twin = 0.0;
+  double ShearWindow() const;
+  bool ShearFaceCheckDue() const;
+  void CheckCriteria(MeshBlockPack* pmbp);   // (CheckForRefinement)
   void RedistAndRefineMeshBlocks(ParameterInput *pin, int nnew, int ndel);
 
   void DerefineCCSameRank(DvceArray5D<Real> &a, DvceArray5D<Real> &ca);

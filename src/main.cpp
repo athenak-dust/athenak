@@ -40,6 +40,7 @@
 #include "outputs/outputs.hpp"
 #include "driver/driver.hpp"
 #include "utils/utils.hpp"
+#include "dust/dust_input.hpp"
 
 // MPI/OpenMP headers
 #if MPI_PARALLEL_ENABLED
@@ -92,11 +93,16 @@ int main(int argc, char *argv[]) {
     return(0);
   }
 #else  // no OpenMP
-  if (MPI_SUCCESS != MPI_Init(&argc, &argv)) {
+  // Gravity can assemble host rows with std::thread even in GPU/Serial builds.
+  // MPI remains confined to this main thread; MULTIPLE is not needed here.
+  int mpiprv;
+  if (MPI_SUCCESS != MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &mpiprv)) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "MPI Initialization failed." << std::endl;
-    return(0);
+    return(EXIT_FAILURE);
   }
+  // Modules that start workers check the provided support before doing so.
+  // A serial run can still use a library providing only SINGLE.
 #endif  // OPENMP_PARALLEL_ENABLED
   // Get process id (rank) in MPI_COMM_WORLD
   if (MPI_SUCCESS != MPI_Comm_rank(MPI_COMM_WORLD, &(global_variable::my_rank))) {
@@ -262,6 +268,8 @@ int main(int argc, char *argv[]) {
     // read parameters from restart file
     restartfile.Open(restart_file.c_str(),IOWrapper::FileMode::read,single_file_per_rank);
     pinput->LoadFromFile(restartfile, single_file_per_rank);
+    // retired-compat: pbin blocks of an older restart file keep their format (recorded before -i)
+    dust::RecordRestartPbinGaps(pinput);
   }
 
   // read parameters from input file.  If both -r and -i are specified, this will
@@ -272,7 +280,11 @@ int main(int argc, char *argv[]) {
     infile.Close();
     pinput->CheckBlockNames();
   }
+  dust::CheckRetiredEnvironment();   // retired-compat (the ATHENA_* switches)
+  dust::RenameCommandLineKeys(pinput, argc, argv);   // retired-compat
   pinput->ModifyFromCmdline(argc, argv);
+  // retired-compat: keys renamed / merged read under their new names
+  dust::ApplyRenamedKeys(pinput);
 
   // Dump input parameters and quit if code was run with -n option.
   if (narg_flag) {

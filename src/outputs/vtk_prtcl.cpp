@@ -12,18 +12,21 @@
 #include <vector>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>      // fwrite(), fclose(), fopen(), fnprintf(), snprintf()
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "athena.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "globals.hpp"
 #include "mesh/mesh.hpp"
 #include "particles/particles.hpp"
+#include "particles/particle_counts.hpp"
 #include "outputs.hpp"
 
 //----------------------------------------------------------------------------------------
@@ -47,17 +50,15 @@ void ParticleVTKOutput::LoadOutputData(Mesh *pm) {
   Kokkos::realloc(outpart_rdata, pp->nrdata, npout_thisrank);
   Kokkos::realloc(outpart_idata, pp->nidata, npout_thisrank);
 
-  // Create mirror view on device of host view of output particle real/int data
-  auto d_outpart_rdata = Kokkos::create_mirror_view(Kokkos::DefaultHostExecutionSpace(),
-                                                    outpart_rdata);
-  auto d_outpart_idata = Kokkos::create_mirror_view(Kokkos::DefaultHostExecutionSpace(),
-                                                    outpart_idata);
-  // Copy particle positions into device mirrors
-  Kokkos::deep_copy(d_outpart_rdata, pp->prtcl_rdata);
-  Kokkos::deep_copy(d_outpart_idata, pp->prtcl_idata);
-  // Copy particle positions from device mirror to host output array
-  Kokkos::deep_copy(outpart_rdata, d_outpart_rdata);
-  Kokkos::deep_copy(outpart_idata, d_outpart_idata);
+  // Copy the live particles to the host output arrays.  The particle arrays may be longer than
+  // the live particles (the 25% headroom of the dust splits and of the particle exchange), so
+  // the whole arrays come to the host first and the first npout_thisrank columns are taken
+  // there (a strided device subview cannot be copied to host memory directly).
+  auto h_rdata = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->prtcl_rdata);
+  auto h_idata = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->prtcl_idata);
+  const auto live = std::make_pair(0, npout_thisrank);
+  Kokkos::deep_copy(outpart_rdata, Kokkos::subview(h_rdata, Kokkos::ALL, live));
+  Kokkos::deep_copy(outpart_idata, Kokkos::subview(h_idata, Kokkos::ALL, live));
 }
 
 //----------------------------------------------------------------------------------------
@@ -146,18 +147,18 @@ void ParticleVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   if (!big_end) {
     for (int i=0; i<(3*npout_thisrank); ++i) { Swap4Bytes(&data[i]); }
   }
-  // calculate local data offset
-  std::vector<int> rank_offset(global_variable::nranks, 0);
+  // calculate local data offset (64-bit: the particles of all ranks before this one)
+  const std::int64_t rank_offset = particles::RankOffset(pm->nprtcl_eachrank,
+                                                         global_variable::my_rank);
   int npout_min = pm->nprtcl_eachrank[0];
   for (int n=1; n<global_variable::nranks; ++n) {
-    rank_offset[n] = rank_offset[n-1] + pm->nprtcl_eachrank[n-1];
     npout_min = std::min(npout_min, pm->nprtcl_eachrank[n]);
   }
 
   // Write particle positions
   {
     std::size_t datasize = sizeof(float);
-    std::size_t myoffset=header_offset + 3*rank_offset[global_variable::my_rank]*datasize;
+    std::size_t myoffset=header_offset + 3*rank_offset*datasize;
     // collective writes for minimum number of particles across ranks
     if (partfile.Write_any_type_at_all(&(data[0]),3*npout_min,myoffset,"float")
           != static_cast<size_t>(3*npout_min)) {
@@ -185,7 +186,11 @@ void ParticleVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   bool have_written_pointdata_header = false;
 
   // Write gid of points
+  // the dust tag is 64-bit (words PTAG, PTAGH); ptag holds its float32 value (exact
+  // below 2^24, as before), and PTAGH is not written as a column of its own
+  const bool hiword = (pm->pmb_pack->ppart->nidata > PTAGH);
   for (int n=0; n<(pm->pmb_pack->ppart->nidata); ++n) {
+    if (hiword && n == static_cast<int>(PTAGH)) continue;
     std::stringstream msg;
 
     if (!have_written_pointdata_header) {
@@ -211,8 +216,14 @@ void ParticleVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     header_offset += msg.str().size();
 
     // Loop over particles, load gid into data[]
-    for (int p=0; p<npout_thisrank; ++p) {
-      data[p] = static_cast<float>(outpart_idata(n,p));
+    if (hiword && n == static_cast<int>(PTAG)) {
+      for (int p=0; p<npout_thisrank; ++p) {
+        data[p] = static_cast<float>(TagFromWords(outpart_idata(PTAG,p), outpart_idata(PTAGH,p)));
+      }
+    } else {
+      for (int p=0; p<npout_thisrank; ++p) {
+        data[p] = static_cast<float>(outpart_idata(n,p));
+      }
     }
     // swap data for this variable into big endian order
     if (!big_end) {
@@ -221,7 +232,7 @@ void ParticleVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
 
     // calculate local data offset and write gid
     std::size_t datasize = sizeof(float);
-    std::size_t myoffset=header_offset + rank_offset[global_variable::my_rank]*datasize;
+    std::size_t myoffset=header_offset + rank_offset*datasize;
     // collective writes for minimum number of particles across ranks
     if (partfile.Write_any_type_at_all(&(data[0]),npout_min,myoffset,"float")
           != static_cast<size_t>(npout_min)) {
@@ -269,7 +280,7 @@ void ParticleVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     }
 
     std::size_t datasize = sizeof(float);
-    std::size_t myoffset=header_offset + 3*rank_offset[global_variable::my_rank]*datasize;
+    std::size_t myoffset=header_offset + 3*rank_offset*datasize;
     // collective writes for minimum number of particles across ranks
     if (partfile.Write_any_type_at_all(&(data[0]),3*npout_min,myoffset,"float")
           != static_cast<size_t>(3*npout_min)) {

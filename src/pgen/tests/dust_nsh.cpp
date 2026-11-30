@@ -31,16 +31,25 @@
 //! boundaries) and in 3D (azimuthal in IM2/IPVY, shear-periodic x1 boundaries).
 //! Errors written to "<basename>-errs.dat"; per-species drift history available with
 //! <problem>/user_hist = true.
-
-// C headers
+//!
+//! Dust on refined meshes: with <problem>/cloud_root_random = true the particles start as
+//! root parents (<problem>/root_placement = lattice | random | generic) that split exactly to
+//! the leaves as refinable clouds (see pgen/dust_amr/dust_setup.hpp).  Perturbations of the
+//! equilibrium for the tests of refined meshes: <problem>/two_stream_v (two cold streams
+//! along x2) and blob_amp (a heavier dust disc), 2-D point particles; gas_vx_amp (a
+//! divergence-free u_x(y)) in 3-D; dust_ymode_amp (dust masses modulated along y, with error
+//! columns in the history) for 3-D root clouds.  <problem>/ba_* adds the 2-D diagnostic
+//! outputs of pgen/dust_amr/dust_snapshots.cpp.
+//!
+//! The related problems are separate problem generators in pgen/dust_amr: the unstratified
+//! streaming instability (dust_si_unstrat), the stratified 3-D one (dust_si_strat), and the
+//! drag tests without rotation (dust_damping_amr, dusty_wave_amr).
 
 // C++ headers
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>     // fopen(), fprintf()
 #include <iostream>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,11 +59,13 @@
 #include "parameter_input.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "mesh/mesh.hpp"
-#include "eos/eos.hpp"
 #include "hydro/hydro.hpp"
 #include "particles/particles.hpp"
 #include "dust/dust.hpp"
+#include "dust/dust_species.hpp"
 #include "outputs/outputs.hpp"
+#include "pgen/dust_amr/dust_setup.hpp"
+#include "pgen/dust_amr/dust_snapshots.hpp"
 
 // functions for error output and user history
 void DustNSHErrors(ParameterInput *pin, Mesh *pm);
@@ -62,99 +73,12 @@ void DustNSHHistory(HistoryData *pdata, Mesh *pm);
 
 namespace {
 
-//----------------------------------------------------------------------------------------
-//! \fn HashUniform01
-//! \brief Reproducible stateless pseudo-random number in [0,1), suitable for device code.
+// the NSH equilibrium of 3-D refinable clouds: the error columns of the history
+dust_setup::DustTest3D dtest3d_;
 
-KOKKOS_INLINE_FUNCTION
-Real HashUniform01(std::uint64_t key) {
-  // SplitMix64 finalizer. Using particle tags as keys makes the initial condition
-  // independent of Kokkos execution order and therefore reproducible on CPU and GPU.
-  key += UINT64_C(0x9e3779b97f4a7c15);
-  key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-  key = (key ^ (key >> 27)) * UINT64_C(0x94d049bb133111eb);
-  key ^= key >> 31;
-#if SINGLE_PRECISION_ENABLED
-  // All integers through 2^24 are exactly representable as float.  Using 24 bits keeps
-  // the largest result at 1 - 2^-24; casting a 53-bit value to float could round to 1.
-  return static_cast<Real>(key >> 40) * static_cast<Real>(1.0/16777216.0);
-#else
-  return static_cast<Real>(key >> 11) * static_cast<Real>(1.0/9007199254740992.0);
-#endif
-}
-
-//----------------------------------------------------------------------------------------
-//! \fn SolveNSH
-//! \brief Solves the (2+2N)x(2+2N) linear system for the multi-species NSH drift
-//! equilibrium by Gaussian elimination with partial pivoting. Unknown ordering:
-//! [u_x, u_phi, v_x,1, v_phi,1, ..., v_x,N, v_phi,N].
-
-void SolveNSH(const Real omega0, const Real qshear, const Real ax,
-              const std::vector<Real> &eps, const std::vector<Real> &taus,
-              Real &ugx, Real &ugp, std::vector<Real> &vx, std::vector<Real> &vp) {
-  int ns = static_cast<int>(eps.size());
-  if (ns == 0) {
-    ugx = 0.0;
-    ugp = -ax/(2.0*omega0);
-    vx.clear();
-    vp.clear();
-    return;
-  }
-  int n = 2 + 2*ns;
-  std::vector<std::vector<Real>> a(n, std::vector<Real>(n+1, 0.0));
-
-  // gas radial:  2*Om*u_phi + sum eps_s/tau_s*(v_x,s - u_x) = -a_x
-  a[0][1] = 2.0*omega0;
-  for (int s=0; s<ns; ++s) {
-    a[0][0]     -= eps[s]/taus[s];
-    a[0][2+2*s] += eps[s]/taus[s];
-  }
-  a[0][n] = -ax;
-  // gas azimuthal: -(2-q)*Om*u_x + sum eps_s/tau_s*(v_phi,s - u_phi) = 0
-  a[1][0] = -(2.0-qshear)*omega0;
-  for (int s=0; s<ns; ++s) {
-    a[1][1]     -= eps[s]/taus[s];
-    a[1][3+2*s] += eps[s]/taus[s];
-  }
-  // dust radial / azimuthal for each species
-  for (int s=0; s<ns; ++s) {
-    int rx = 2+2*s, rp = 3+2*s;
-    a[rx][rp] = 2.0*omega0;
-    a[rx][rx] -= 1.0/taus[s];
-    a[rx][0]  += 1.0/taus[s];
-    a[rp][rx] = -(2.0-qshear)*omega0;
-    a[rp][rp] -= 1.0/taus[s];
-    a[rp][1]  += 1.0/taus[s];
-  }
-
-  // Gaussian elimination with partial pivoting
-  for (int c=0; c<n; ++c) {
-    int piv = c;
-    for (int r=c+1; r<n; ++r) {
-      if (fabs(a[r][c]) > fabs(a[piv][c])) {piv = r;}
-    }
-    std::swap(a[c], a[piv]);
-    for (int r=c+1; r<n; ++r) {
-      Real f = a[r][c]/a[c][c];
-      for (int cc=c; cc<=n; ++cc) {a[r][cc] -= f*a[c][cc];}
-    }
-  }
-  std::vector<Real> x(n);
-  for (int r=n-1; r>=0; --r) {
-    Real sum = a[r][n];
-    for (int cc=r+1; cc<n; ++cc) {sum -= a[r][cc]*x[cc];}
-    x[r] = sum/a[r][r];
-  }
-
-  ugx = x[0];
-  ugp = x[1];
-  vx.resize(ns);
-  vp.resize(ns);
-  for (int s=0; s<ns; ++s) {
-    vx[s] = x[2+2*s];
-    vp[s] = x[3+2*s];
-  }
-}
+// the midplane ratios of the new species keys as the problem generator resolved them;
+// empty before (a restarted run: epsilon_N directly)
+std::vector<Real> nsh_eps_resolved;
 
 //----------------------------------------------------------------------------------------
 //! \fn ReadNSHParams
@@ -163,21 +87,13 @@ void SolveNSH(const Real omega0, const Real qshear, const Real ax,
 void ReadNSHParams(ParameterInput *pin, MeshBlockPack *pmbp,
                    Real &omega0, Real &qshear, Real &etavk,
                    std::vector<Real> &eps, std::vector<Real> &taus) {
-  dust::DustGasDrag *pdust = pmbp->pdust;
-  int ns = (pdust != nullptr) ? pdust->nspecies : 0;
   omega0 = pin->GetReal("shearing_box","omega0");
   qshear = pin->GetReal("shearing_box","qshear");
   etavk  = pin->GetReal("problem","etavk");
-  eps.resize(ns);
-  taus.resize(ns);
-  bool has_eps = pin->DoesParameterExist("problem","eps_1");
-  for (int s=0; s<ns; ++s) {
-    if (has_eps) {
-      eps[s] = pin->GetReal("problem","eps_" + std::to_string(s+1));
-    } else {
-      eps[s] = pdust->dust_to_gas/static_cast<Real>(ns);
-    }
-    taus[s] = pdust->taus.h_view(s);
+  dust_setup::ReadSpecies(pin, pmbp, false, eps, taus);
+  if (pmbp->pdust != nullptr && dust::Species(pin).new_init &&
+      nsh_eps_resolved.size() == eps.size()) {
+    eps = nsh_eps_resolved;
   }
 }
 
@@ -189,34 +105,31 @@ void ReadNSHParams(ParameterInput *pin, MeshBlockPack *pmbp,
 
 void ProblemGenerator::DustNSH(ParameterInput *pin, const bool restart) {
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
-  bool has_particles = (pmbp->ppart != nullptr);
-  bool has_dust = (pmbp->pdust != nullptr);
-  if (has_particles != has_dust) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-              << std::endl << "NSH requires both <particles> and <dust>, or neither "
-              << "for the dust-free gas equilibrium" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
-  bool dust_active = has_particles && has_dust;
-  bool random_placement = false;
-  if (dust_active) {
-    std::string placement =
-        pin->GetOrAddString("problem","particle_placement","lattice");
-    random_placement = (placement.compare("random") == 0);
-    if (!random_placement && placement.compare("lattice") != 0) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                << std::endl << "<problem>/particle_placement must be lattice or random"
-                << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-  }
+  const bool dust_active = dust_setup::DustActive(pmy_mesh_);
+  dust_setup::RejectKeys(pin, "dust_nsh", {
+      {"dust_test", "none", "dust_damping_amr or dusty_wave_amr"},
+      {"dust_test_vz0", "0", "dust_damping_amr"},
+      {"stratified_dust", "false", "dust_si_strat"},
+      {"stratified_dust_sampling", "weight", "dust_si_strat"},
+      {"dust_zcut", "0", "dust_si_strat"},
+      {"nsh_vertical", "false", "dust_si_strat"},
+      {"vertical_bc", "none", "dust_si_strat"}});
+  dust_snapshots::Setup(pin, pmy_mesh_, dust_active);
+  dust_setup::SetupHistory(pin);
+  const bool random_placement = dust_active &&
+      pin->GetOrAddString("problem", "particle_placement", "lattice") == "random";
   bool check_equilibrium =
       pin->GetOrAddBoolean("problem","check_equilibrium",!random_placement);
   pgen_final_func = check_equilibrium ? DustNSHErrors : nullptr;
   // Keep this enrolled in dust-free runs as well so an otherwise unchanged input
   // with user_hist=true remains valid; the callback emits no dust columns in that mode.
   user_hist_func = DustNSHHistory;
-  if (restart) return;
+  dust_setup::EnrollRefinement(pin, pmy_mesh_, this);
+  if (restart) {
+    dust_snapshots::Restart(pin, pmy_mesh_);
+    dust_setup::LogRestartParticles(pmy_mesh_);
+    return;
+  }
 
   if (pmbp->phydro == nullptr) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
@@ -229,31 +142,18 @@ void ProblemGenerator::DustNSH(ParameterInput *pin, const bool restart) {
     std::exit(EXIT_FAILURE);
   }
 
-  Real omega0, qshear, etavk;
+  Real omega0 = 0.0, qshear = 0.0, etavk = 0.0;
   std::vector<Real> eps, taus;
   ReadNSHParams(pin, pmbp, omega0, qshear, etavk, eps, taus);
   int nspec = static_cast<int>(eps.size());
   Real ax = 2.0*omega0*etavk;
-
-  // the radial forcing must be applied to the gas by the standard const_accel source
-  // term (so that dust particles do not feel it); verify the input file sets it up
-  {
-    bool ok = pin->GetOrAddBoolean("hydro_srcterms","const_accel",false);
-    Real val = ok ? pin->GetReal("hydro_srcterms","const_accel_val") : 0.0;
-    int dir = ok ? pin->GetInteger("hydro_srcterms","const_accel_dir") : 0;
-    if (!ok || dir != 1 || fabs(val - ax) > 1.0e-12*fabs(ax)) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                << std::endl << "NSH test requires <hydro_srcterms> const_accel = true, "
-                << "const_accel_dir = 1, const_accel_val = 2*omega0*etavk = " << ax
-                << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-  }
+  if (dust_active && dust::Species(pin).new_init) nsh_eps_resolved = eps;   // DustNSHErrors
+  dust_setup::CheckRadialForcing(pin, ax);
 
   // equilibrium drift velocities
-  Real ugx, ugp;
-  std::vector<Real> vx, vp;
-  SolveNSH(omega0, qshear, ax, eps, taus, ugx, ugp, vx, vp);
+  Real ugx = 0.0, ugp = 0.0;
+  std::vector<Real> vx(nspec, 0.0), vp(nspec, 0.0);
+  dust_setup::SolveNSH(omega0, qshear, ax, eps, taus, ugx, ugp, vx, vp);
   if (global_variable::my_rank == 0) {
     if (dust_active) {
       std::cout << "# NSH equilibrium: u_gx=" << ugx << " u_gphi=" << ugp << std::endl;
@@ -267,131 +167,110 @@ void ProblemGenerator::DustNSH(ParameterInput *pin, const bool restart) {
     }
   }
 
-  // initialize uniform gas at the equilibrium; azimuthal component is IM2 in 3D and
-  // IM3 in the 2D r-z geometry (matching ShearingBoxCC::SourceTermsCC)
+  // initialize uniform gas at the equilibrium
   Real rho0 = pin->GetOrAddReal("problem","rho0",1.0);
   bool three_d = pmy_mesh_->three_d;
-  auto &indcs = pmy_mesh_->mb_indcs;
-  int &ng = indcs.ng;
-  int n1 = indcs.nx1 + 2*ng;
-  int n2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*ng) : 1;
-  int n3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*ng) : 1;
-  int nmb = pmbp->nmb_thispack;
-  auto &u0 = pmbp->phydro->u0;
-  par_for("nsh_gas", DevExeSpace(),0,(nmb-1),0,(n3-1),0,(n2-1),0,(n1-1),
-  KOKKOS_LAMBDA(int m, int k, int j, int i) {
-    u0(m,IDN,k,j,i) = rho0;
-    u0(m,IM1,k,j,i) = rho0*ugx;
-    u0(m,IM2,k,j,i) = three_d ? rho0*ugp : 0.0;
-    u0(m,IM3,k,j,i) = three_d ? 0.0 : rho0*ugp;
-  });
+  dust_setup::InitUniformGas(pmy_mesh_, rho0, ugx, ugp);
+  // <problem>/gas_vx_amp, gas_vx_ny: a non-axisymmetric gas velocity u_x += A sin(k_y y)
+  // (gas_vx_ny wavelengths along x2; divergence free) for the check of the frame in which the drag
+  // samples the gas inside a step of the 3-D shearing box (the cell averages of the sine)
+  {
+    const Real gamp = pin->GetOrAddReal("problem", "gas_vx_amp", 0.0);
+    if (gamp != 0.0 && three_d) {
+      auto &indcs = pmy_mesh_->mb_indcs;
+      const int ng = indcs.ng, nmb = pmbp->nmb_thispack;
+      const int n1 = indcs.nx1 + 2*ng, n2 = indcs.nx2 + 2*ng, n3 = indcs.nx3 + 2*ng;
+      auto &u0 = pmbp->phydro->u0;
+      const auto &ms = pmy_mesh_->mesh_size;
+      const Real ky = 2.0*M_PI*pin->GetOrAddReal("problem", "gas_vx_ny", 1.0)/(ms.x2max - ms.x2min);
+      auto &mbs = pmbp->pmb->mb_size;
+      const int js0 = indcs.js, nx2 = indcs.nx2;
+      par_for("nsh_gas_vx_ky", DevExeSpace(),0,(nmb-1),0,(n3-1),0,(n2-1),0,(n1-1),
+      KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        const Real dy = mbs.d_view(m).dx2;
+        const Real y = CellCenterX(j - js0, nx2, mbs.d_view(m).x2min, mbs.d_view(m).x2max);
+        const Real avg = (cos(ky*(y - 0.5*dy)) - cos(ky*(y + 0.5*dy)))/(ky*dy);   // <sin> over the cell
+        u0(m,IM1,k,j,i) += u0(m,IDN,k,j,i)*gamp*avg;
+      });
+    }
+  }
 
   // There are no particle or dust modules to initialize in the dust-free equilibrium.
   if (!dust_active) return;
 
-  // Initialize particles at the per-species equilibrium velocities. The lattice is the
-  // quiet start used by the NSH regression test. Random placement is the warm start for
-  // nonlinear streaming-instability calculations (e.g. Johansen et al. 2007 Run BA).
-  particles::Particles *ppar = pmbp->ppart;
-  int npart = ppar->nprtcl_thispack;
-  auto &pr = ppar->prtcl_rdata;
-  auto &pi = ppar->prtcl_idata;
-  auto &mbsize = pmbp->pmb->mb_size;
-  auto gids = pmbp->gids;
-  int npart_permb = npart/nmb;
-  int ncells = indcs.nx1*indcs.nx2*indcs.nx3;
-  int ppc_int = npart_permb/ncells;
-  if ((!random_placement &&
-       ((npart_permb != ppc_int*ncells) || (ppc_int % nspec != 0))) ||
-      (random_placement && (npart % nspec != 0))) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "NSH lattice placement requires <particles>/ppc to be an integer "
-              << "multiple of <dust>/nspecies; random placement requires the total "
-              << "number of particles per rank to be divisible by <dust>/nspecies"
-              << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
-  int lnx1 = indcs.nx1, lnx2 = indcs.nx2, lnx3 = indcs.nx3;
-  Real ppc = pin->GetOrAddReal("particles","ppc",1.0);
-  std::uint64_t random_seed = static_cast<std::uint64_t>(
-      pin->GetOrAddInteger("problem","random_seed",1));
-  auto &taus_ = pmbp->pdust->taus;
-  // per-species device table: [s][0]=v_x, [s][1]=v_phi, [s][2]=mass factor
-  DualArray2D<Real> spdat("nsh_spdat",nspec,3);
-  for (int s=0; s<nspec; ++s) {
-    spdat.h_view(s,0) = vx[s];
-    spdat.h_view(s,1) = vp[s];
-    spdat.h_view(s,2) = eps[s]*rho0*static_cast<Real>(nspec)/ppc;
-  }
-  spdat.template modify<HostMemSpace>();
-  spdat.template sync<DevExeSpace>();
-
-  par_for("nsh_part", DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
-    int m, s;
-    if (random_placement) {
-      // Offset the tag stream before hashing so different seeds generate independent
-      // position sets.  XOR with the raw tag is not sufficient: for consecutive tags
-      // spanning complete power-of-two ranges it only permutes the same set of keys.
-      std::uint64_t key = static_cast<std::uint64_t>(pi(PTAG,p))
-                        + random_seed*UINT64_C(0x9e3779b97f4a7c15);
-      m = static_cast<int>(HashUniform01(key)*static_cast<Real>(nmb));
-      if (m > (nmb-1)) {m = nmb-1;}
-      Real ux = HashUniform01(key + UINT64_C(0x632be59bd9b4e019));
-      Real uy = HashUniform01(key + UINT64_C(0x8cb92baa3f3d8dd7));
-      Real uz = HashUniform01(key + UINT64_C(0x58f38ded6f7c55b5));
-      pr(IPX,p) = mbsize.d_view(m).x1min
-                + ux*(mbsize.d_view(m).x1max - mbsize.d_view(m).x1min);
-      pr(IPY,p) = mbsize.d_view(m).x2min
-                + uy*(mbsize.d_view(m).x2max - mbsize.d_view(m).x2min);
-      pr(IPZ,p) = three_d ? mbsize.d_view(m).x3min
-                + uz*(mbsize.d_view(m).x3max - mbsize.d_view(m).x3min) : 0.0;
-      // Stripe species by the local particle index. Unlike PTAG % nspec, this remains
-      // balanced when <particles>/assign_tag=rank_order and nranks shares a factor with
-      // nspec. The divisibility check above guarantees equal counts in this pack.
-      s = p % nspec;
-    } else {
-      m = p/npart_permb;
-      if (m > (nmb-1)) {m = nmb-1;}
-      int q = p - m*npart_permb;
-      int c = q/ppc_int;
-      s = (q % ppc_int) % nspec;
-      int i = c % lnx1;
-      int j = (c/lnx1) % lnx2;
-      int k = c/(lnx1*lnx2);
-      pr(IPX,p) = CellCenterX(i, lnx1, mbsize.d_view(m).x1min,
-                             mbsize.d_view(m).x1max);
-      pr(IPY,p) = CellCenterX(j, lnx2, mbsize.d_view(m).x2min,
-                             mbsize.d_view(m).x2max);
-      pr(IPZ,p) = three_d ?
-          CellCenterX(k, lnx3, mbsize.d_view(m).x3min, mbsize.d_view(m).x3max) : 0.0;
+  dust_setup::DustInit d;
+  d.rho0 = rho0;
+  d.eps = eps;
+  d.vx = vx;
+  d.vp = vp;
+  d.placement = "lattice";
+  const bool cloud_root_random = dust::GetCloudRootRandom(pin, pmbp->pdust);
+  // the NSH equilibrium of 3-D refinable clouds in the shearing box, with the error
+  // columns of the drag tests (gas against its equilibrium, dust density against eps rho0)
+  if (three_d && nspec == 1 && cloud_root_random && pmbp->pdust->Clouds3D()) {
+    dtest3d_.on = true;
+    dtest3d_.nsh = true;
+    dtest3d_.rho0 = rho0; dtest3d_.eps = eps[0]; dtest3d_.ts = taus[0];
+    dtest3d_.ux0 = ugx; dtest3d_.uy0 = ugp;
+    // <problem>/dust_ymode_amp, dust_ymode_n: the root parent masses times
+    // 1 + amp cos(ky y), advected with the drift and the shear
+    const Real yamp = pin->GetOrAddReal("problem", "dust_ymode_amp", 0.0);
+    if (yamp != 0.0) {
+      const auto &ms = pmy_mesh_->mesh_size;
+      dtest3d_.ymode = true;
+      dtest3d_.yamp = yamp;
+      dtest3d_.ky = 2.0*M_PI*pin->GetOrAddReal("problem", "dust_ymode_n", 1.0)/(ms.x2max - ms.x2min);
+      dtest3d_.yvx = vx[0]; dtest3d_.yvy = vp[0]; dtest3d_.qom = qshear*omega0;
+      dtest3d_.hface = 2.0*(ms.x1max - ms.x1min)/pmy_mesh_->mesh_indcs.nx1;
+      dtest3d_.x1min = ms.x1min; dtest3d_.x1max = ms.x1max;
+      d.yamp = dtest3d_.yamp;
+      d.ky = dtest3d_.ky;
     }
-    pi(PGID,p) = gids + m;
-    pi(PSP,p) = s;
-    pr(IPTS,p) = taus_.d_view(s);
-    Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
-    if (three_d) {vol *= mbsize.d_view(m).dx3;}
-    pr(IPM,p) = spdat.d_view(s,2)*vol;
-    pr(IPVX,p) = spdat.d_view(s,0);
-    pr(IPVY,p) = three_d ? spdat.d_view(s,1) : 0.0;
-    pr(IPVZ,p) = three_d ? 0.0 : spdat.d_view(s,1);
-    pr(IPRX,p) = 0.0;
-    pr(IPRY,p) = 0.0;
-    pr(IPRZ,p) = 0.0;
-  });
+  }
+  dust_setup::PlaceParticles(pin, pmy_mesh_, d);
+  particles::Particles *ppar = pmbp->ppart;
+
+  // two cold streams along x2 for the multi-stream regrid test; the
+  // particles below the midplane get +two_stream_v added to their x2 velocity, the others
+  // two_stream_v_upper (default -two_stream_v) (2-D lattice or random placement)
+  const Real two_stream_v = pin->GetOrAddReal("problem", "two_stream_v", 0.0);
+  const Real two_stream_vu = pin->GetOrAddReal("problem", "two_stream_v_upper", -two_stream_v);
+  if (two_stream_v != 0.0 || two_stream_vu != 0.0) {
+    if (three_d || cloud_root_random) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/two_stream_v needs a 2-D run without cloud_root_random" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    auto &prs = ppar->prtcl_rdata;
+    par_for("nsh_two_stream", DevExeSpace(), 0, ppar->nprtcl_thispack-1, KOKKOS_LAMBDA(const int p) {
+      prs(IPVY,p) += (prs(IPY,p) < 0.0) ? two_stream_v : two_stream_vu;
+    });
+  }
+
+  // a dust blob; the particles within blob_r of (blob_x1, blob_x2)
+  // (periodic distance) carry (1 + blob_amp) times their mass (2-D lattice or random placement)
+  const Real blob_amp = pin->GetOrAddReal("problem", "blob_amp", 0.0);
+  if (blob_amp != 0.0) {
+    if (three_d || cloud_root_random) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/blob_amp needs a 2-D run without cloud_root_random" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    const Real bx = pin->GetReal("problem", "blob_x1"), by = pin->GetReal("problem", "blob_x2");
+    const Real br = pin->GetReal("problem", "blob_r");
+    const Real lx = pmy_mesh_->mesh_size.x1max - pmy_mesh_->mesh_size.x1min;
+    const Real ly = pmy_mesh_->mesh_size.x2max - pmy_mesh_->mesh_size.x2min;
+    auto &prb = ppar->prtcl_rdata;
+    par_for("nsh_blob", DevExeSpace(), 0, ppar->nprtcl_thispack-1, KOKKOS_LAMBDA(const int p) {
+      Real dx = prb(IPX,p) - bx, dy = prb(IPY,p) - by;
+      dx -= lx*std::round(dx/lx); dy -= ly*std::round(dy/ly);
+      if (dx*dx + dy*dy < br*br) prb(IPM,p) *= (1.0 + blob_amp);
+    });
+  }
 
   // particle timestep from the largest drift speed (transport is radial drift here)
-  Real vmax = 1.0e-30;
-  for (int s=0; s<nspec; ++s) {
-    vmax = std::max(vmax, fabs(vx[s]));
-    vmax = std::max(vmax, fabs(vp[s]));
-  }
-  Real dtnew = std::numeric_limits<float>::max();
-  auto &msize = pmbp->pmb->mb_size;
-  dtnew = std::min(dtnew, msize.h_view(0).dx1/vmax);
-  dtnew = std::min(dtnew, msize.h_view(0).dx2/vmax);
-  if (three_d) {dtnew = std::min(dtnew, msize.h_view(0).dx3/vmax);}
-  ppar->dtnew = dtnew;
-
+  dust_setup::SetParticleDt(pmy_mesh_, vx, vp,
+                            std::max(std::fabs(two_stream_v), std::fabs(two_stream_vu)));
   return;
 }
 
@@ -413,7 +292,7 @@ void DustNSHErrors(ParameterInput *pin, Mesh *pm) {
   ReadNSHParams(pin, pmbp, omega0, qshear, etavk, eps, taus);
   Real ugx, ugp;
   std::vector<Real> vx, vp;
-  SolveNSH(omega0, qshear, 2.0*omega0*etavk, eps, taus, ugx, ugp, vx, vp);
+  dust_setup::SolveNSH(omega0, qshear, 2.0*omega0*etavk, eps, taus, ugx, ugp, vx, vp);
 
   // mean gas velocities over active cells
   auto &indcs = pm->mb_indcs;
@@ -507,42 +386,15 @@ void DustNSHErrors(ParameterInput *pin, Mesh *pm) {
   return;
 }
 
+
 //----------------------------------------------------------------------------------------
 //! \fn void DustNSHHistory()
-//! \brief User history output: per-species sums of the radial and azimuthal dust drift
-//! velocities and particle counts (summed over ranks; divide sums by counts for means).
+//! \brief User history output: the per-species drift sums of dust_setup, the ba_history
+//! columns, and for 3-D refinable clouds the error columns of the equilibrium
 
 void DustNSHHistory(HistoryData *pdata, Mesh *pm) {
-  if (pm->pmb_pack->ppart == nullptr || pm->pmb_pack->pdust == nullptr) {
-    pdata->nhist = 0;
-    return;
-  }
-  particles::Particles *ppar = pm->pmb_pack->ppart;
-  int nspec = pm->pmb_pack->pdust->nspecies;
-  bool three_d = pm->three_d;
-  int nsout = std::min(nspec, NHISTORY_VARIABLES/3);
-  pdata->nhist = 3*nsout;
-
-  auto &pr = ppar->prtcl_rdata;
-  auto &pi = ppar->prtcl_idata;
-  int npart = ppar->nprtcl_thispack;
-  int ivazim = three_d ? IPVY : IPVZ;
-  for (int s=0; s<nsout; ++s) {
-    pdata->label[3*s  ] = "vxsum_" + std::to_string(s+1);
-    pdata->label[3*s+1] = "vpsum_" + std::to_string(s+1);
-    pdata->label[3*s+2] = "np_" + std::to_string(s+1);
-    Real sx = 0.0, sp = 0.0, sn = 0.0;
-    Kokkos::parallel_reduce("nsh_hist",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
-    KOKKOS_LAMBDA(const int &p, Real &x_, Real &p_, Real &n_) {
-      if (pi(PSP,p) == s) {
-        x_ += pr(IPVX,p);
-        p_ += pr(ivazim,p);
-        n_ += 1.0;
-      }
-    }, Kokkos::Sum<Real>(sx), Kokkos::Sum<Real>(sp), Kokkos::Sum<Real>(sn));
-    pdata->hdata[3*s  ] = sx;
-    pdata->hdata[3*s+1] = sp;
-    pdata->hdata[3*s+2] = sn;
-  }
-  return;
+  if (!dust_setup::SpeciesHistory(pdata, pm)) return;
+  dust_snapshots::HistoryColumns(pdata, pm);
+  dust_setup::DustTest3DHistory(pdata, pm, dtest3d_);
+  dust_snapshots::Write(pm);
 }

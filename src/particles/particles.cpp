@@ -6,9 +6,12 @@
 //! \file particles.cpp
 //! \brief implementation of Particles class constructor and assorted other functions
 
-#include <iostream>
-#include <string>
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <string>
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -16,6 +19,8 @@
 #include "mesh/mesh.hpp"
 #include "bvals/bvals.hpp"
 #include "particles.hpp"
+#include "particle_counts.hpp"
+#include "dust/dust_species.hpp"
 
 namespace particles {
 //----------------------------------------------------------------------------------------
@@ -31,7 +36,11 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   // read number of particles per cell, and calculate number of particles this pack
-  Real ppc = pin->GetOrAddReal("particles","ppc",1.0);
+  // Dust: with <dust>/ppc_N (or ppc_per_species) the resolved species table
+  // (parsed here, before the allocation) gives the total; <particles>/ppc is then not
+  // allowed.  The dust use of <particles>/ppc alone is the legacy input (to be
+  // deprecated); other particle types retain this generic input.
+  Real ppc = static_cast<Real>(dust::RootPpc(pin));
 
   // compute number of particles as real number, since ppc can be < 1
   auto &indcs = pmy_pack->pmesh->mb_indcs;
@@ -93,7 +102,9 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
         // azimuthal velocity lives in IPVZ, matching gas IM3), plus the RK registers
         // (x1,v1), the recorded drag rate R_j, stopping time, and mass
         nrdata = 17;
-        nidata = 3;   // PGID, PTAG, PSP (species index)
+        // PGID, PTAG, PSP (species index), PLEV (cloud level), PTAGH (high word of the
+        // 64-bit tag)
+        nidata = 5;
         break;
       }
     default:
@@ -110,6 +121,7 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
 // destructor
 
 Particles::~Particles() {
+  delete pbval_part;
 }
 
 //----------------------------------------------------------------------------------------
@@ -119,28 +131,48 @@ Particles::~Particles() {
 
 void Particles::CreateParticleTags(ParameterInput *pin) {
   std::string assign = pin->GetOrAddString("particles","assign_tag","index_order");
+  // the tags are 64-bit for dust (words PTAG, PTAGH), the int32 PTAG alone for cosmic rays;
+  // all ranks together may hold more than 2^31 particles (the counts of all ranks are known)
+  const bool hiword = (nidata > PTAGH);
+  const int *count = pmy_pack->pmesh->nprtcl_eachrank;
+  const int nranks = global_variable::nranks, myrank = global_variable::my_rank;
+  auto int32_tags = [&](const std::int64_t tag_max) {   // the same decision on every rank
+    if (!hiword && tag_max > std::numeric_limits<std::int32_t>::max()) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "Particle tags are int32 for this particle type: the largest tag "
+                << tag_max << " does not fit" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  };
 
   // tags are assigned sequentially within this rank, starting at 0 with rank=0
   if (assign.compare("index_order") == 0) {
-    int tagstart = 0;
-    for (int n=1; n<=global_variable::my_rank; ++n) {
-      tagstart += pmy_pack->pmesh->nprtcl_eachrank[n-1];
-    }
-
+    const std::int64_t tagstart = RankOffset(count, myrank);
+    int32_tags(TotalCount(count, nranks) - 1);
     auto &pi = prtcl_idata;
     par_for("ptags",DevExeSpace(),0,(nprtcl_thispack-1),
     KOKKOS_LAMBDA(const int p) {
-      pi(PTAG,p) = tagstart + p;
+      const std::uint64_t t = static_cast<std::uint64_t>(tagstart + p);
+      pi(PTAG,p) = TagLo(t);
+      if (hiword) pi(PTAGH,p) = TagHi(t);
     });
 
   // tags are assigned sequentially across ranks
   } else if (assign.compare("rank_order") == 0) {
-    int myrank = global_variable::my_rank;
-    int nranks = global_variable::nranks;
+    std::int64_t tag_max = -1;   // the last particle of a rank r has the tag r + nranks (n_r - 1)
+    for (int r=0; r<nranks; ++r) {
+      if (count[r] > 0) {
+        tag_max = std::max(tag_max, r + static_cast<std::int64_t>(nranks)*(count[r] - 1));
+      }
+    }
+    int32_tags(tag_max);
     auto &pi = prtcl_idata;
     par_for("ptags",DevExeSpace(),0,(nprtcl_thispack-1),
     KOKKOS_LAMBDA(const int p) {
-      pi(PTAG,p) = myrank + nranks*p;
+      const std::uint64_t t = static_cast<std::uint64_t>(myrank) +
+                              static_cast<std::uint64_t>(nranks)*static_cast<std::uint64_t>(p);
+      pi(PTAG,p) = TagLo(t);
+      if (hiword) pi(PTAGH,p) = TagHi(t);
     });
 
   // tag algorithm not recognized, so quit with error
