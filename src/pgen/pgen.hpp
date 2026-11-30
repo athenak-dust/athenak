@@ -97,6 +97,7 @@ class ProblemGenerator {
   void Shwave(ParameterInput *pin, const bool restart);
   void SelfGravityWave(ParameterInput *pin, const bool restart);
   void StreamingLinear(ParameterInput *pin, const bool restart);
+  void StreamingLinearMulti(ParameterInput *pin, const bool restart);
   void RadiationLinearWave(ParameterInput *pin, const bool restart);
   void RadiationBeam(ParameterInput *pin, const bool restart);
   void Z4cBoostedPuncture(ParameterInput *pin, const bool restart);

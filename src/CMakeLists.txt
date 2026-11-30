@@ -184,6 +184,7 @@ add_executable(
         pgen/tests/shwave.cpp
         pgen/tests/simple_wave.cpp
         pgen/tests/streaming_linear.cpp
+        pgen/tests/streaming_linear_multi.cpp
         pgen/tests/rad_beam.cpp
         pgen/tests/rad_linear_wave.cpp
         pgen/tests/z4c_boosted_puncture.cpp
