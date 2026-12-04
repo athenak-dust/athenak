@@ -65,7 +65,6 @@ add_executable(
         pgen/dust_amr/dusty_wave_amr.cpp
 
         dust/dust.cpp
-        dust/dust_density.cpp
         dust/dust_newdt.cpp
         dust/dust_dtdiag.cpp
         dust/dust_pm.cpp

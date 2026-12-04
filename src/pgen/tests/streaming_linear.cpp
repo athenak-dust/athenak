@@ -1038,12 +1038,13 @@ void StreamingLinearHistory(HistoryData *pdata, Mesh *pm) {
   // OutputModeAmplitude (streaming2d_single.c); x radial, y AZIMUTHAL, z vertical as in
   // Athena's .dat (dugy_max <-> dugp_re/im, ugz_max <-> dugz_re/im).  At t = 0 each is |f~|
   // of that field; NOT mode-selective (a grid-scale sideband dominates them first).  The
-  // dust density is the module's own deposit (AssembleDustDensityNow: collective, once per
-  // history output).  The framework MPI_SUMs every column, so the maxima are reduced with
-  // MPI_MAX and pre-divided by the rank count.
+  // dust density is the module's own deposit, as the dust_total_rho output writes it
+  // (DepositScienceFields, mass only, no audit line: collective, once per history output).
+  // The framework MPI_SUMs every column, so the maxima are reduced with MPI_MAX and
+  // pre-divided by the rank count.
   if (peaks) {
-    pmbp->pdust->AssembleDustDensityNow();
-    auto &rhop = pmbp->pdust->rho_dust;
+    DvceArray5D<Real> rhop("stream_rhop", 1, 1, 1, 1, 1);
+    pmbp->pdust->DepositScienceFields(rhop, false, true);
     Real ugx0 = ugx_, ugp0 = ugp_, rhop0 = rhop0_;
     Real dgm = 0.0, dpm = 0.0, uxm = 0.0, upm = 0.0, uzm = 0.0;
     Kokkos::parallel_reduce("stream_hmax",Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),

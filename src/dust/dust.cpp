@@ -61,7 +61,6 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     solver_r("dust_solver_r",1,1,1,1,1),
     solver_p("dust_solver_p",1,1,1,1,1),
     solver_ap("dust_solver_ap",1,1,1,1,1),
-    rho_dust("rho_dust",1,1,1,1,1),
     pmy_pack(ppack) {
   // print the compile-time choices of the dust module once at start
   // (DUST_CLOUD_LAUNCH_BOUNDS: dust.hpp; DUST_R_QR_COLUMNS, DUST_R_DIAG: dust_resample.hpp)
@@ -1249,9 +1248,6 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       Kokkos::realloc(solver_p, nmb, 3, ncells3, ncells2, ncells1);
     }
   }
-  // the deposited dust density (diagnostics/outputs, AssembleDustDensityNow)
-  Kokkos::realloc(rho_dust, nmb, 1, ncells3, ncells2, ncells1);
-  Kokkos::deep_copy(rho_dust, 0.0);
 
   // (4) allocate boundary communication objects -----------------------------------------
   pbval_qp = new MeshBoundaryValuesDep(pmy_pack, pin);
@@ -1271,14 +1267,6 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     }
     pbval_solver_add = new MeshBoundaryValuesDep(pmy_pack, pin);
     pbval_solver_add->InitializeBuffers(3);
-  }
-  // exchanges of the deposited dust density (AssembleDustDensityNow)
-  pbval_rd = new MeshBoundaryValuesDep(pmy_pack, pin);
-  pbval_rd->InitializeBuffers(1);
-  pbval_rc = new MeshBoundaryValuesCC(pmy_pack, pin, false);
-  pbval_rc->InitializeBuffers(1);
-  if (shear_x1 && pmy_pack->pmesh->three_d) {
-    psbox_rc = new ShearingBoxCC(pmy_pack, pin, 1);
   }
   // shear-periodic remap of the u* radial ghost zones (3D shearing box only)
   if (shear_x1 && pmy_pack->pmesh->three_d) {
@@ -1635,9 +1623,6 @@ DustGasDrag::~DustGasDrag() {
   if (pbval_solver_copy != nullptr) delete pbval_solver_copy;
   if (pbval_solver_add != nullptr) delete pbval_solver_add;
   if (psbox_us != nullptr) {delete psbox_us;}
-  if (pbval_rd != nullptr) {delete pbval_rd;}
-  if (pbval_rc != nullptr) {delete pbval_rc;}
-  if (psbox_rc != nullptr) {delete psbox_rc;}
   if (pbval_dc != nullptr) delete pbval_dc;
   if (global_variable::my_rank == 0 && cloud_dc1 && dc_prof_n_[0] > 0) {
     // (<dust>/amr_profile only: fenced phases of the dc1 correction on rank 0)

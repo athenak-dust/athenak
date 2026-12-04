@@ -1,10 +1,12 @@
 # AthenaK input: the "linC" linear streaming-instability test of Bai & Stone (2010, ApJS 190,
 # 297; Table 2 / Appendix).  Code: github.com/athenak-dust/athenak, branch si-linmode (the
-# problem generator src/pgen/tests/streaming_linear.cpp; needs the phst, dust_dpm and vtk_dbl
-# outputs of that branch).  Reproduces the 2026-09-29 run on the jhlim0918/athenak fork
-# (branch dust-multigrid, commit eb5c7129): the dust side (particles, deposits, dust_dpm
-# dumps, phst, the dust history columns) to every digit, the gas to machine round-off
+# problem generator src/pgen/tests/streaming_linear.cpp; needs the vtk_dbl output of that
+# branch).  Reproduced the 2026-09-29 run on the jhlim0918/athenak fork (branch
+# dust-multigrid, commit eb5c7129): the dust side (particles, deposits, the dust density
+# dumps, the dust history columns) to every digit, the gas to machine round-off
 # (|drho| <= 3e-16 after 20 steps; that branch's hydro carries later upstream commits).
+# The dust density dumps are now dust_total_rho (the dust branch's deposit; the earlier
+# dust_dpm output gave the same field here and was removed).
 #
 # Mode: tau_s = 0.01, eps = 2, K_x = K_z = 1500 (K = k eta r), eta v_K / c_s = 0.05.
 # Linear growth rate s = 0.5980690 Omega, omega_R = 0.1049236 Omega (e-folding 1.67/Omega).
@@ -136,8 +138,8 @@ file_type  = phst
 dt         = 0.02
 
 <output3>
-file_type  = vtk          # particle-mesh dust density
-variable   = dust_dpm
+file_type  = vtk          # particle-mesh dust density (the drag's deposit)
+variable   = dust_total_rho
 dt         = 0.1
 vtk_dbl    = true
 

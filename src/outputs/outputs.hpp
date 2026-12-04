@@ -24,7 +24,7 @@
     #error NHISTORY > NREDUCTION in outputs.hpp
 #endif
 
-#define NOUTPUT_CHOICES 167
+#define NOUTPUT_CHOICES 166
 // choices for output variables used in <ouput> blocks in input file
 // TO ADD MORE CHOICES:
 //   - add more strings to array below, change NOUTPUT_CHOICES above appropriately
@@ -112,9 +112,7 @@ static const char *var_choice[NOUTPUT_CHOICES] = {
   // in the input keys), dust_sN_rho, dust_sN_mom1..3.  The single-species names
   // dust_sN_rho, dust_sN_mom (three components), dust_sN_mom1..3 are matched by
   // DustSpeciesVariable below (and checked as 165).
-  "dust_species",
-  // Dust particle-mesh density with the module's deposit kernel and ghost exchange (166)
-  "dust_dpm"
+  "dust_species"
 };
 
 // (names provisional) dust_species: 0; dust_sN_rho, dust_sN_mom,
