@@ -198,6 +198,18 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     // little per cycle at this interval; 0 turns it off
     point_sort_interval = std::max(0, pin->GetOrAddInteger("dust", "point_sort_interval", 50));
   }
+  // compensated (Kahan) particle position update (the columns are allocated by Particles,
+  // which reads the same key)
+  compensated_push = pin->GetOrAddBoolean("dust", "compensated_push", false);
+  if (compensated_push && pmy_pack->ppart->nrdata <= IPCZ1) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<dust>/compensated_push: particle data has no compensation columns"
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (compensated_push && global_variable::my_rank == 0) {
+    std::cout << "# dust: compensated (Kahan) particle position update ON" << std::endl;
+  }
   // shear-periodic x1 in the leaf traversal (the cloud supports across
   // the radial boundaries on the sheared image)
   shear3d = cloud_dim == 3 &&
