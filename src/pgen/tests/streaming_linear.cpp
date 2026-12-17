@@ -24,6 +24,17 @@
 //!         eq. C2) plus the second-order shift that removes the 2k+- harmonic (eq. C6).
 //!         (the lattice and the 2-D refinable clouds; not the 3-D clouds)
 //! Both seed the same density to first order (they differ by a solenoidal shift).
+//!   noise: NO eigenmode (Yang & Zhu 2021, MNRAS 508, 5538, Sec. 2): uniform NSH gas and
+//!         dust, the quiet-start lattice displaced by independent Gaussian noise in x and z
+//!         (same rms in cell units), sized so that the grid rms of the TSC-deposited dust
+//!         density, their eq. (5), is <problem>/noise_drhop (default 1e-6) of rho_p0;
+//!         <problem>/noise_seed picks the realization (independent of the decomposition).
+//!         The eigenmode amplitudes are then optional (default 0); kx, kz still name the
+//!         mode projected by the history.  2-D lattice only.
+//! With <problem>/dispersion_hist = true (default with cold_start = noise; 2-D lattice) rank 0
+//! appends the Yang & Zhu (2021) eqs. (1)-(6) diagnostics to <basename>.disp at the history
+//! cadence: rms drho_g/rho0, mean and rms of the mass-weighted gas velocity deviation from
+//! NSH, rms drho_p/rho_p0 of the deposit, and the mass-weighted dust velocity dispersion.
 //! The multi-species version of this test (Zhu & Yang 2021) is streaming_linear_multi.
 //!
 //! With <problem>/user_hist = true, the history records the complex Fourier projection
@@ -87,6 +98,9 @@ bool cloud_mode_ = false;
 Real cloud_root_dx1_ = 0.0, cloud_root_dx2_ = 0.0;
 std::string snapshot_basename_;
 int snapshot_every_ = 1, snapshot_calls_ = 0;   // write every N-th history call
+// Yang & Zhu (2021) eqs. (1)-(6) dispersions, appended to <basename>.disp by rank 0
+bool dispersion_ = false;
+std::string dispersion_file_;
 // native restart: the snapshot counters are kept in the input block
 // <problem> (rst_snapshot_number, rst_snapshot_calls), which every restart file carries
 ParameterInput *lina_pin_ = nullptr;
@@ -187,6 +201,58 @@ void SolveNSH2(const Real omega0, const Real qshear, const Real ax,
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn NoiseGaussian
+//! \brief Two independent standard normal deviates from a counter-based hash of
+//! (seed, global lattice index): splitmix64 -> two uniforms -> Box-Muller.  Depends only on
+//! the particle's global lattice site, so the realization is independent of the
+//! MeshBlock layout and the rank count.
+
+KOKKOS_INLINE_FUNCTION
+uint64_t SplitMix64(uint64_t z) {
+  z += 0x9e3779b97f4a7c15ULL;
+  z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27))*0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+KOKKOS_INLINE_FUNCTION
+void NoiseGaussian(uint64_t seed, uint64_t id, Real &g1, Real &g2) {
+  const uint64_t h1 = SplitMix64(seed ^ SplitMix64(2*id));
+  const uint64_t h2 = SplitMix64(seed ^ SplitMix64(2*id + 1));
+  // 53-bit uniforms in (0, 1]
+  const Real u1 = (static_cast<Real>(h1 >> 11) + 1.0)*(1.0/9007199254740992.0);
+  const Real u2 = static_cast<Real>(h2 >> 11)*(1.0/9007199254740992.0);
+  const Real r = sqrt(-2.0*log(u1)), th = 6.283185307179586477*u2;
+  g1 = r*cos(th);
+  g2 = r*sin(th);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn TSCNoiseFactor
+//! \brief rms of drho_p/rho_p0 per cell for unit rms displacement (in cell units, independent
+//! in x and z) of an n x n per-cell quiet-start lattice deposited with TSC:
+//!   drho/rho0 = (1/n^2) sum_p [W'(u_x) W(u_z) xi_x + W(u_x) W'(u_z) xi_z],
+//! so rms = sqrt(2 S0 S1)/n^2 with S0 = sum_q W(u_q)^2, S1 = sum_q W'(u_q)^2 over the 1-D
+//! lattice offsets u_q = (q + 1/2)/n - 1/2 from the cell centre (n = 2: 0.4918).
+
+Real TSCNoiseFactor(const int n) {
+  Real s0 = 0.0, s1 = 0.0;
+  for (int q = -3*n; q <= 3*n; ++q) {
+    const Real u = (static_cast<Real>(q) + 0.5)/static_cast<Real>(n) - 0.5;
+    const Real a = std::fabs(u);
+    Real w = 0.0, dw = 0.0;
+    if (a < 0.5) {
+      w = 0.75 - a*a;  dw = 2.0*a;
+    } else if (a < 1.5) {
+      w = 0.5*(1.5 - a)*(1.5 - a);  dw = 1.5 - a;
+    }
+    s0 += w*w;
+    s1 += dw*dw;
+  }
+  return std::sqrt(2.0*s0*s1)/static_cast<Real>(n*n);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn CacheNSH
 //! \brief NSH background (with the optional radial boost) for the history's peak-amplitude
 //! columns; called at start AND on restart, where the generator returns before its own solve.
@@ -262,6 +328,18 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
     std::exit(EXIT_FAILURE);
   }
   lina_pin_ = pin;
+  {
+    const std::string cs = pin->GetOrAddString("problem", "cold_start", "radial");
+    dispersion_ = pin->GetOrAddBoolean("problem", "dispersion_hist", cs == "noise");
+    if (dispersion_ && (pmy_mesh_->three_d || (pmy_mesh_->pmb_pack->pdust != nullptr &&
+        pmy_mesh_->pmb_pack->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud))) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/dispersion_hist (and cold_start = noise) need the 2-D point-"
+                << "particle lattice" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    dispersion_file_ = pin->GetString("job", "basename") + ".disp";
+  }
   if (restart) {
     // native restart: gas, particles and the dust counters come from the
     // file; here only what the history function needs
@@ -314,18 +392,40 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   Real etavk = pin->GetReal("problem","etavk");
   Real eps  = pin->GetReal("problem","eps");
   Real taus = pmbp->pdust->taus.h_view(0);
-  Real wr = pin->GetReal("problem","omega_re");   // (unused at t=0, kept for reference)
+  // particle cold start (see the file header)
+  std::string cold_start = pin->GetOrAddString("problem","cold_start","radial");
+  if (cold_start != "radial" && cold_start != "yj07" && cold_start != "noise") {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<problem>/cold_start must be 'radial', 'yj07' or 'noise', not '"
+              << cold_start << "'" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  const bool yj07 = (cold_start == "yj07");
+  const bool noise = (cold_start == "noise");
+  // eigenmode amplitudes: required for a seeded mode, optional (default 0) with noise
+  auto amp = [&](const char *key) {
+    return noise ? pin->GetOrAddReal("problem", key, 0.0) : pin->GetReal("problem", key);
+  };
+  Real wr = amp("omega_re");   // (unused at t=0, kept for reference)
   (void) wr;
   // complex amplitudes (code units): gas density, gas velocities, dust density (real
   // normalization), dust velocities
-  Real Agr = pin->GetReal("problem","drhog_re"), Agi = pin->GetReal("problem","drhog_im");
-  Real Uxr = pin->GetReal("problem","dugx_re"),  Uxi = pin->GetReal("problem","dugx_im");
-  Real Upr = pin->GetReal("problem","dugp_re"),  Upi = pin->GetReal("problem","dugp_im");
-  Real Uzr = pin->GetReal("problem","dugz_re"),  Uzi = pin->GetReal("problem","dugz_im");
-  Real Apr = pin->GetReal("problem","drhop_re");
-  Real Vxr = pin->GetReal("problem","dvpx_re"),  Vxi = pin->GetReal("problem","dvpx_im");
-  Real Vpr = pin->GetReal("problem","dvpp_re"),  Vpi = pin->GetReal("problem","dvpp_im");
-  Real Vzr = pin->GetReal("problem","dvpz_re"),  Vzi = pin->GetReal("problem","dvpz_im");
+  Real Agr = amp("drhog_re"), Agi = amp("drhog_im");
+  Real Uxr = amp("dugx_re"),  Uxi = amp("dugx_im");
+  Real Upr = amp("dugp_re"),  Upi = amp("dugp_im");
+  Real Uzr = amp("dugz_re"),  Uzi = amp("dugz_im");
+  Real Apr = amp("drhop_re");
+  Real Vxr = amp("dvpx_re"),  Vxi = amp("dvpx_im");
+  Real Vpr = amp("dvpp_re"),  Vpi = amp("dvpp_im");
+  Real Vzr = amp("dvpz_re"),  Vzi = amp("dvpz_im");
+  if (noise && (Agr != 0.0 || Agi != 0.0 || Uxr != 0.0 || Uxi != 0.0 || Upr != 0.0 ||
+                Upi != 0.0 || Uzr != 0.0 || Uzi != 0.0 || Apr != 0.0 || Vxr != 0.0 ||
+                Vxi != 0.0 || Vpr != 0.0 || Vpi != 0.0 || Vzr != 0.0 || Vzi != 0.0)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<problem>/cold_start = noise seeds no eigenmode: remove the mode "
+              << "amplitudes (drhog_re ... dvpz_im) from <problem>" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 
   // radial forcing consistency check (const_accel on the gas)
   Real ax = 2.0*omega0*etavk;
@@ -378,20 +478,11 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
 
   CacheNSH(pin, pmbp);
 
-  // particle cold start (see the file header)
-  std::string cold_start = pin->GetOrAddString("problem","cold_start","radial");
-  if (cold_start != "radial" && cold_start != "yj07") {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "<problem>/cold_start must be 'radial' or 'yj07', not '" << cold_start
-              << "'" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
-  const bool yj07 = (cold_start == "yj07");
   // YJ07 App. C: cos(kx x) cos(kz z) = [cos(k+.x) + cos(k-.x)]/2, k+- = (kx, +-kz); each
   // plane wave of relative amplitude a = A/2 is seeded by
   //   xi = -(k/k^2) a sin(k.x0) + (k/(2 k^2)) a^2 sin(2 k.x0)       (eqs. C2, C6)
   // -> the radial and vertical shifts of the lattice site (x0, z0)
-  const Real yj_a = 0.5*pin->GetReal("problem","drhop_re")/(pin->GetReal("problem","eps")*rho0);
+  const Real yj_a = 0.5*Apr/(eps*rho0);
   const Real yj_k2 = kx*kx + kz*kz;
   auto yj07_shift = KOKKOS_LAMBDA(Real x0, Real z0, Real &xi_x, Real &xi_z) {
     Real php = kx*x0 + kz*z0, phm = kx*x0 - kz*z0;
@@ -403,6 +494,14 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   // the 3-D LinA (x1 radial, x2 azimuthal, x3 vertical; the state uniform in x2):
   // refinable clouds on the root lattice (npar1d^2 per root cell in x1-x3, one per root cell in
   // x2), split to the leaves, the seed imprinted after the split with seed_after_split
+  if (noise && (lina3d ||
+                pmbp->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud ||
+                boost != 0.0 || pin->GetOrAddBoolean("problem", "prescribed_gas", false))) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<problem>/cold_start = noise: 2-D point-particle lattice only (no clouds, "
+              << "3-D, boost_vx or prescribed_gas)" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   if (pmy_mesh_->three_d && pmbp->pdust->Clouds3D()) {
     if (yj07) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
@@ -842,6 +941,32 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
     }
   } else {
   int nrdata = ppar->nrdata;
+  // cold_start = noise: Gaussian lattice displacements of rms noise_sig (cell units)
+  Real noise_sig = 0.0;
+  uint64_t noise_seed = 0;
+  int nsub1 = 1;     // global sub-lattice sites along x1 (the hash index)
+  Real gx1min = pmy_mesh_->mesh_size.x1min, gx2min = pmy_mesh_->mesh_size.x2min;
+  if (noise) {
+    const Real target = pin->GetOrAddReal("problem", "noise_drhop", 1.0e-6);
+    noise_seed = static_cast<uint64_t>(pin->GetOrAddInteger("problem", "noise_seed", 1));
+    const Real fac = TSCNoiseFactor(npar1d);
+    noise_sig = target/fac;
+    nsub1 = pmy_mesh_->mesh_indcs.nx1*npar1d;
+    if (pmbp->pdust->deposit != DustDeposit::tsc ||
+        pmy_mesh_->multilevel) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<problem>/cold_start = noise is calibrated for the TSC deposit on a "
+                << "uniform mesh" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (global_variable::my_rank == 0) {
+      std::cout << "# streaming_linear: cold_start = noise (Yang & Zhu 2021), lattice "
+                << npar1d << "x" << npar1d << " per cell, Gaussian displacement rms "
+                << noise_sig << " cells in x and z, TSC factor " << fac
+                << " -> rms drho_p/rho_p0 = " << target << ", seed " << noise_seed
+                << std::endl;
+    }
+  }
   par_for("stream_part", DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
     int m = p/npart_permb;
     if (m > (nmb-1)) {m = nmb-1;}
@@ -870,7 +995,17 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
     Real ce = cos(kx*x0), se = sin(kx*x0);
     Real cz = cos(kz*z0), sz = sin(kz*z0);
     Real zs = z0;
-    if (yj07) {
+    if (noise) {
+      // global sub-lattice site of (x0, z0) -> decomposition-independent realization
+      const uint64_t ig = static_cast<uint64_t>(
+          floor((x0 - gx1min)/dx1*static_cast<Real>(npar1d)));
+      const uint64_t jg = static_cast<uint64_t>(
+          floor((z0 - gx2min)/dx2*static_cast<Real>(npar1d)));
+      Real g1, g2;
+      NoiseGaussian(noise_seed, jg*static_cast<uint64_t>(nsub1) + ig, g1, g2);
+      pr(IPX,p) = x0 + noise_sig*dx1*g1;
+      zs = z0 + noise_sig*dx2*g2;
+    } else if (yj07) {
       Real xi_x, xi_z;
       yj07_shift(x0, z0, xi_x, xi_z);
       pr(IPX,p) = x0 + xi_x;
@@ -1077,6 +1212,107 @@ void StreamingLinearHistory(HistoryData *pdata, Mesh *pm) {
 #endif
     Real rnorm = 1.0/static_cast<Real>(global_variable::nranks);
     for (int n=0; n<8; ++n) {pdata->hdata[6+n] = mx[n]*rnorm;}
+
+    // ---- Yang & Zhu (2021) eqs. (1)-(6) -> <basename>.disp (rank 0) ------------------
+    // volume averages over the active cells; the densities about rho0 / rho_p0 (no
+    // cancellation at 1e-6), the velocity deviations from the NSH drift (x radial,
+    // y azimuthal, z vertical), the gas ones weighted by rho_g/<rho_g> (eqs. 3-4), the dust
+    // ones by the particle mass (eq. 6)
+    if (dispersion_) {
+      Real c[11] = {0.0};   // vol, vol*dg, vol*dg^2, vol*dp, vol*dp^2,
+                            // vol*rho*du_{x,y,z}, vol*rho*du_{x,y,z}^2
+      Kokkos::parallel_reduce("stream_disp_g1",
+      Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),
+      KOKKOS_LAMBDA(const int &idx, Real &v_, Real &g1_, Real &g2_, Real &p1_, Real &p2_) {
+        int m = (idx)/nkji;
+        int k = (idx - m*nkji)/nji;
+        int j = (idx - m*nkji - k*nji)/nx1;
+        int i = (idx - m*nkji - k*nji - j*nx1) + is;
+        k += ks;
+        j += js;
+        const Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+        const Real dg = u0(m,IDN,k,j,i) - rho0, dp = rhop(m,0,k,j,i) - rhop0;
+        v_ += vol;
+        g1_ += vol*dg;
+        g2_ += vol*dg*dg;
+        p1_ += vol*dp;
+        p2_ += vol*dp*dp;
+      }, Kokkos::Sum<Real>(c[0]), Kokkos::Sum<Real>(c[1]), Kokkos::Sum<Real>(c[2]),
+         Kokkos::Sum<Real>(c[3]), Kokkos::Sum<Real>(c[4]));
+      Kokkos::parallel_reduce("stream_disp_g2",
+      Kokkos::RangePolicy<>(DevExeSpace(),0,nmkji),
+      KOKKOS_LAMBDA(const int &idx, Real &x1_, Real &y1_, Real &z1_, Real &x2_, Real &y2_,
+                    Real &z2_) {
+        int m = (idx)/nkji;
+        int k = (idx - m*nkji)/nji;
+        int j = (idx - m*nkji - k*nji)/nx1;
+        int i = (idx - m*nkji - k*nji - j*nx1) + is;
+        k += ks;
+        j += js;
+        const Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+        const Real d = u0(m,IDN,k,j,i);
+        const Real dux = u0(m,IM1,k,j,i)/d - ugx0;     // radial
+        const Real duy = u0(m,IM3,k,j,i)/d - ugp0;     // azimuthal (r-z: IM3)
+        const Real duz = u0(m,IM2,k,j,i)/d;            // vertical
+        x1_ += vol*d*dux;  y1_ += vol*d*duy;  z1_ += vol*d*duz;
+        x2_ += vol*d*dux*dux;  y2_ += vol*d*duy*duy;  z2_ += vol*d*duz*duz;
+      }, Kokkos::Sum<Real>(c[5]), Kokkos::Sum<Real>(c[6]), Kokkos::Sum<Real>(c[7]),
+         Kokkos::Sum<Real>(c[8]), Kokkos::Sum<Real>(c[9]), Kokkos::Sum<Real>(c[10]));
+      Real q[7] = {0.0};    // sum m, m*dv_{x,y,z}, m*dv_{x,y,z}^2
+      Kokkos::parallel_reduce("stream_disp_p",
+      Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
+      KOKKOS_LAMBDA(const int &p, Real &m_, Real &x1_, Real &y1_, Real &z1_, Real &x2_,
+                    Real &y2_, Real &z2_) {
+        const Real mp = pr(IPM,p);
+        const Real dvx = pr(IPVX,p) - vnx0;            // radial
+        const Real dvy = pr(IPVZ,p) - vnp0;            // azimuthal (r-z: IPVZ)
+        const Real dvz = pr(IPVY,p);                   // vertical
+        m_ += mp;
+        x1_ += mp*dvx;  y1_ += mp*dvy;  z1_ += mp*dvz;
+        x2_ += mp*dvx*dvx;  y2_ += mp*dvy*dvy;  z2_ += mp*dvz*dvz;
+      }, Kokkos::Sum<Real>(q[0]), Kokkos::Sum<Real>(q[1]), Kokkos::Sum<Real>(q[2]),
+         Kokkos::Sum<Real>(q[3]), Kokkos::Sum<Real>(q[4]), Kokkos::Sum<Real>(q[5]),
+         Kokkos::Sum<Real>(q[6]));
+      Real all[18];
+      for (int n=0; n<11; ++n) all[n] = c[n];
+      for (int n=0; n<7; ++n) all[11+n] = q[n];
+#if MPI_PARALLEL_ENABLED
+      MPI_Allreduce(MPI_IN_PLACE, all, 18, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+#endif
+      if (global_variable::my_rank == 0) {
+        const Real vt = all[0];
+        const Real mg = rho0 + all[1]/vt;                    // <rho_g>
+        const Real drg = std::sqrt(std::fmax(0.0, all[2]/vt - SQR(all[1]/vt)));
+        const Real mpd = rhop0 + all[3]/vt;                  // <rho_p>
+        const Real drp = std::sqrt(std::fmax(0.0, all[4]/vt - SQR(all[3]/vt)));
+        Real ubar[3], du[3], vbar[3], dv[3];
+        for (int n=0; n<3; ++n) {
+          ubar[n] = all[5+n]/(vt*mg);
+          du[n] = std::sqrt(std::fmax(0.0, all[8+n]/(vt*mg) - SQR(ubar[n])));
+          vbar[n] = all[12+n]/all[11];
+          dv[n] = std::sqrt(std::fmax(0.0, all[15+n]/all[11] - SQR(vbar[n])));
+        }
+        FILE *fp = std::fopen(dispersion_file_.c_str(), "r");
+        const bool fresh = (fp == nullptr);
+        if (fp != nullptr) std::fclose(fp);
+        fp = std::fopen(dispersion_file_.c_str(), "a");
+        if (fp != nullptr) {
+          if (fresh) {
+            std::fprintf(fp, "# Yang & Zhu (2021) eqs. (1)-(6); x radial, y azimuthal, "
+                         "z vertical; velocities from the NSH drift (code units)\n"
+                         "# [1]=time [2]=drhog/<rhog> [3]=dugx [4]=dugy [5]=dugz "
+                         "[6]=drhop/<rhop> [7]=dvpx [8]=dvpy [9]=dvpz [10]=<dugx>bar "
+                         "[11]=<dugy>bar [12]=<dugz>bar [13]=<dvpx>bar [14]=<dvpy>bar "
+                         "[15]=<dvpz>bar [16]=<rhog> [17]=<rhop>\n");
+          }
+          std::fprintf(fp, "%.10e %.8e %.8e %.8e %.8e %.8e %.8e %.8e %.8e %.8e %.8e %.8e "
+                       "%.8e %.8e %.8e %.14e %.14e\n", pm->time, drg/mg, du[0], du[1], du[2],
+                       drp/mpd, dv[0], dv[1], dv[2], ubar[0], ubar[1], ubar[2], vbar[0],
+                       vbar[1], vbar[2], mg, mpd);
+          std::fclose(fp);
+        }
+      }
+    }
   }
   if (snapshots_) {
     const bool due = (snapshot_calls_++ % snapshot_every_) == 0;
