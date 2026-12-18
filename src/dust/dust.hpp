@@ -202,6 +202,20 @@ struct CloudGeometry {
 };
 
 //----------------------------------------------------------------------------------------
+//! CompensatedDrift: the position (x0, c0) -- rounded value and low-order part -- moved by d
+//! with compensated (Kahan) summation: column ix gets the rounded sum, column ic its low part.
+//! The true position x0 + c0 + d is kept to within ~ulp(d), not ~ulp(x0), per step.
+template <class PR>
+KOKKOS_INLINE_FUNCTION
+void CompensatedDrift(const PR &pr, const int p, const int ix, const int ic, const Real x0,
+                      const Real c0, const Real d) {
+  const Real y = d + c0;
+  const Real t = x0 + y;
+  pr(ic,p) = y - (t - x0);
+  pr(ix,p) = t;
+}
+
+//----------------------------------------------------------------------------------------
 //! TriggerCloudCode: the cloud code the density trigger uses with <dust>/cloud_split_max_level =
 //! lcap and amr_rho_kernel_above_split_max_level = split_max_level (the default is leaf): a plain
 //! cloud above lcap (switched to a finer leaf by the cloud instant switch, the
@@ -1871,6 +1885,14 @@ class DustGasDrag {
   // <dust>/point_sort_interval: point particles (no refinable clouds) reordered by
   // (block, k, j, i) every this many cycles (0: never); sorts done and their fenced seconds
   int point_sort_interval = 0;
+  // <dust>/compensated_push: the particle drift adds the increment dt*v (built from
+  // velocities only) to the stage-start position with compensated (Kahan) summation, the
+  // low-order parts kept in IPCX..IPCZ1.  Off: the original update, bitwise.  On, the
+  // stage update gam0*x + gam1*x1 + beta*dt*v otherwise rounds by ~ulp(x) every step, a
+  // bias that grows linearly in time for steady velocities (grains in the particle density
+  // of linear tests at high resolution).  Costs 6 Reals per particle; a restart must use
+  // the same setting (nrdata is checked).
+  bool compensated_push = false;
   unsigned long long point_sort_count = 0;
   double point_sort_seconds = 0.0;
   bool cloud_sort_random = false;     // diagnostic: a random permutation instead
