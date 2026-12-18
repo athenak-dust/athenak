@@ -8,7 +8,7 @@ The `dust` branch holds the dust module of [AthenaK](https://github.com/IAS-Astr
 - science outputs for the particles (`pbin`, `phst`) and dust mesh fields in the standard binary output,
 - self-gravity of the dust and of the gas with a multigrid Poisson solver that works on refined meshes and in the (stratified) shearing box.
 
-Example inputs for everything below are in [`inputs/dust_amr/`](inputs/dust_amr); each starts with a comment that says what it tests and how long it runs. Every dust problem has its own problem generator (section 3, Problem generators).
+Example inputs for everything below are in [`inputs/dust_amr/`](inputs/dust_amr) (the linear streaming-instability tests in [`inputs/dust/`](inputs/dust)); each starts with a comment that says what it tests and how long it runs. Every dust problem has its own problem generator (section 3, Problem generators).
 
 ## 1. Dust species and outputs
 
@@ -26,7 +26,7 @@ All in `<dust>` unless noted; species are numbered `N = 1 .. nspecies` (the part
 - `species_distribution = powerlaw`: `tau_s_min`/`tau_s_max` (or `stokes_min`/`stokes_max`) spaced logarithmically, the total `epsilon` or `Z` split as `t_s^mass_slope`, and `ppc_per_species`.
 - `column_normalization` (with `Z_N`): `redraw` (default; the whole column mass is placed inside the box, draws outside are redrawn), `full_profile` (the Gaussian is cut at the box), or `domain` (the dust mass in the box is `Z` times the gas mass in the box).
 - With `ppc_N` the key `<particles>/ppc` must not be given. The resolved species table is printed at start-up and stored in the restart files; a restart with a different table stops.
-- `dust_nsh`, `dust_si_unstrat`, `dust_si_strat`, `dust_damping_amr`, `dusty_wave_amr`, `dusty_wave` and `dust_damping` take the new keys (`Z_N` only `dust_si_strat`). `streaming_linear`, `dust_freefall`, `dust_jeans` and `dust_snapshot_clump` take only the legacy abundance and sampling keys (the new stopping-time keys work everywhere except in `dust_jeans`).
+- `dust_nsh`, `dust_si_unstrat`, `dust_si_strat`, `dust_damping_amr`, `dusty_wave_amr`, `dusty_wave` and `dust_damping` take the new keys (`Z_N` only `dust_si_strat`). `streaming_linear`, `streaming_linear_multi` (`taus_N`, `<problem>/eps_N`), `dust_freefall`, `dust_jeans` and `dust_snapshot_clump` take only the legacy abundance and sampling keys (the new stopping-time keys work everywhere except in `dust_jeans`).
 
 ### Continuous size distribution
 
@@ -48,7 +48,7 @@ nsh_quadrature      = 256          # optional: points per bin for the NSH integr
 - `continuous_sampling = log_uniform`: `nspecies` bins of equal width in ln(t_s), equal particle numbers per ln(t_s). Each particle draws t_s uniformly in ln(t_s) inside its bin and carries the mass weight t_s^`mass_slope`/<t_s^`mass_slope`>_bin.
 - `continuous_sampling = equal_mass`: the bin edges sit at the mass quantiles, so every bin holds the same mass. Each particle draws t_s from dM/dln(t_s) ∝ t_s^`mass_slope` inside its bin (t_s^`mass_slope` uniform), and every particle has the same mass. With `mass_slope = 0` this is the same as `log_uniform`.
 - Each bin holds the mass of the distribution between its edges, made exact after placement. The draws come from a hash of the particle index and `<problem>/random_seed`, so they do not depend on the number of ranks.
-- The species id of a particle is its bin. Per-species outputs (`phst`, `dust_species`, the history) are therefore per bin, and `tau_s_N` in the printed table is the geometric bin centre. The table also prints each bin's edges. `pbin` writes every particle's own stopping time.
+- The species id of a particle is its bin. Per-species outputs (`phst`, `dust_species`, the history) are therefore per bin, and `tau_s_N` in the printed table is the geometric bin center. The table also prints each bin's edges. `pbin` writes every particle's own stopping time.
 - The drag uses each particle's own stopping time: `stopping_time_mode` defaults to `particle_static` (`species_fixed` stops the run).
 - `dust_si_unstrat` and `dust_si_strat` (including `nsh_vertical`) start every particle in the NSH equilibrium of the continuous distribution, at its own stopping time (and, with `nsh_vertical`, at its own height).
 - 3-D point particles on a uniform mesh only (`cloud_root_random = true`; no refinable clouds, SMR or AMR).
@@ -64,6 +64,7 @@ nsh_quadrature      = 256          # optional: points per bin for the NSH integr
 | `variable = dust_total` | `dust_total_rho`, `dust_total_mom1..3` alone |
 | `variable = dust_species` | `dust_sN_rho`, `dust_sN_mom1..3` for every species (single fields: `dust_sN_rho`, `dust_sN_mom`, `dust_sN_momK`); costs one deposit per species |
 | `precision = double` | float64 mesh fields in `bin` output (float32 is the default) |
+| `file_type = vtk`, `vtk_dbl = true` | float64 mesh fields in `vtk` output (float32 is the default), for perturbations below float32 precision (e.g. the gas density of the linear streaming tests, ~1e-13) |
 
 The dust fields are deposited with the run's own representation (TSC, or the refinable clouds on a refined mesh). `vis/python/bin_convert.py` reads the `bin` files; the dust fields are ordinary variables there.
 
@@ -164,8 +165,10 @@ Every dust problem has its own problem generator (`<problem>/pgen_name`). The pi
 | `dusty_wave_amr` | damped dusty sound wave (`amp`, `wave_n`), no rotation | `dustywave2d_sched_amr` |
 | `dust_freefall` | collapse of a cold dust sphere under its own gravity | `dust_freefall_u128`, `dust_freefall_amr` |
 | `dust_jeans` | linear dusty Jeans mode | `dust_jeans_u128` |
+| `streaming_linear` | linear streaming instability in the unstratified 2-D (r-z) shearing box, one wavelength square: the NSH equilibrium plus one eigenmode (`drhog_re/_im`, `dugx_*`, `dugp_*`, `dugz_*`, `drhop_*`, `dvpx_*`, `dvpp_*`, `dvpz_*`) on a particle lattice shifted by the cold start of Youdin & Johansen (2007) (`cold_start = yj07`; `radial`, the default, shifts in x only), or no eigenmode and Gaussian lattice noise of rms `noise_drhop` (`cold_start = noise`, Yang & Zhu 2021; YZ21 eqs. 1-6 in `<basename>.disp`). `user_hist = true`: projections onto the seeded mode and peak amplitudes in `<basename>.user.hst` | `streaming_linA` .. `streaming_linD` |
+| `streaming_linear_multi` | multi-species twin of `streaming_linear` (Zhu & Yang 2021, Table 1): per-species amplitudes (`drhop_re_N`, ...), each species on its own sub-lattice with the ZY21 App. A cold start; `user_hist = true` projects all eight fields onto the mode | `streaming_zy21_eps2_n4` |
 
-`dust_nsh` is in `src/pgen/tests/`, the others in `src/pgen/dust_amr/`. A key that belongs to another of these problem generators (for example `stratified_dust` in `dust_nsh`) stops the run with the name of the right one. On a refined mesh the particles start as root parents: `<problem>/cloud_root_random = true` (the default with refinable clouds) places `ppc` parents per root cell over the whole box (`root_placement = random`, `lattice` or `generic`), and each parent is split exactly to the leaves it overlaps. On a uniform mesh (or with `amr_pic = instant_switch`) the same keys give the same parents as point particles, so uniform and refined runs start from the same samples. With `cloud_root_random = false` the particles are point particles on a lattice or at random positions (`particle_placement`). The `<problem>/ba_*` keys (2-D) add the field snapshots and the particle density distribution of [`dust_snapshots.cpp`](src/pgen/dust_amr/dust_snapshots.cpp).
+`dust_nsh`, `streaming_linear` and `streaming_linear_multi` are in `src/pgen/tests/`, the others in `src/pgen/dust_amr/`. A key that belongs to another of these problem generators (for example `stratified_dust` in `dust_nsh`) stops the run with the name of the right one. On a refined mesh the particles start as root parents: `<problem>/cloud_root_random = true` (the default with refinable clouds) places `ppc` parents per root cell over the whole box (`root_placement = random`, `lattice` or `generic`), and each parent is split exactly to the leaves it overlaps. On a uniform mesh (or with `amr_pic = instant_switch`) the same keys give the same parents as point particles, so uniform and refined runs start from the same samples. With `cloud_root_random = false` the particles are point particles on a lattice or at random positions (`particle_placement`). The `<problem>/ba_*` keys (2-D) add the field snapshots and the particle density distribution of [`dust_snapshots.cpp`](src/pgen/dust_amr/dust_snapshots.cpp).
 
 ## 4. Tuning parameters
 
@@ -195,6 +198,7 @@ All in `<dust>` unless noted. The defaults are the validated production values; 
 | `<mesh_refinement>/ncycle_check` | (AthenaK) | cycles between refinement checks (50 is enough with self-gravity) |
 | `load_balance_cloud_weight` | 4 | block cost = cells + weight x clouds for the load balance |
 | `particle_x3_bc` | outflow (reflect at a reflecting gas wall) | dust at non-periodic x3 faces |
+| `compensated_push` | false | compensated (Kahan) summation of the particle position update (imex2+, PC2, PC2 refinable clouds): the low-order part of each position is kept in 6 extra particle fields (17 -> 23 reals per particle), so the rounding error of each update (up to half the float64 spacing of the position) is not left to add up over many steps (in linear tests it leaves a grain pattern in the deposited density); off: bitwise unchanged |
 | `<gravity>/kdk_reuse` | true | reuse the closing field at the next opening solve when mesh, phase and dust mass are unchanged |
 | `<gravity>/guess` | `extrapolate` | linear extrapolation of the last two potentials; `previous`: the last potential |
 | `<gravity>/rtol`, `max_iterations` | 1e-10, 150 | multigrid convergence |

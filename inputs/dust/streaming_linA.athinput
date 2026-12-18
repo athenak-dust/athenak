@@ -1,0 +1,148 @@
+# AthenaK input: the linear streaming instability in the unstratified 2-D (r-z) shearing box,
+# the linA test of Youdin & Johansen (2007, ApJ 662, 613), Table 1;
+# problem generator streaming_linear (src/pgen/tests/).
+# Mode: tau_s = 0.1, eps = 3, K_x = K_z = 30, eta v_K/c_s = 0.05;
+# omega = 0.3480127 + 0.4190204 i (units of Omega).
+#
+# Units Omega = c_s = rho0 = 1, eta v_K = 0.05, so k = K/0.05.  The box is ONE wavelength
+# square, L = 2 pi/k, so cells per wavelength = mesh/nx1 = mesh/nx2.  Change the resolution
+# on the command line, e.g.
+#     athena -i streaming_linA.athinput mesh/nx1=64 mesh/nx2=64 meshblock/nx1=64 meshblock/nx2=64
+#
+# Seed: the full-precision eigenvector of the 8x8 two-fluid linear problem (Youdin & Goodman
+# 2005; YJ07), scaled to drho_p/rho_p = 1e-6 and given in code units (densities times rho0,
+# velocities times eta v_K); particles start on a 3 x 3 sub-lattice per cell, shifted by the
+# YJ07 cold start (<problem>/cold_start = yj07).
+# Scheme: WENO-Z, HLLC, IMEX2+ with IMEX dust coupling (drag solver dc1), CFL 0.225, TSC,
+# compensated (Kahan) particle position update (<dust>/compensated_push).
+# Run time: tlim = the end of the Yang & Johansen (2016) window (0.4 pi).
+# Diagnostics: <problem>/user_hist = true writes the complex projections of the dust density,
+# gas density and gas radial momentum onto the seeded mode, and the peak amplitudes, to
+# <basename>.user.hst (growth rate = slope of ln|projection|).  Float64 vtk of dust_total_rho
+# and hydro_w (vtk_dbl = true; the gas density perturbation is far below float32 precision)
+# and float64 pbin of all particles.
+# Setup of the linear tests of the AthenaK dust method paper (2026-12).
+
+<comment>
+problem   = YJ07 linA streaming-instability test, K_x = K_z = 30, tau_s = 0.1, eps = 3
+
+<job>
+basename  = si_linA
+
+<mesh>
+nghost    = 3
+nx1       = 32            # = cells per wavelength
+x1min     = -0.005235987755982988
+x1max     = 0.005235987755982988
+ix1_bc    = periodic
+ox1_bc    = periodic
+nx2       = 32
+x2min     = -0.005235987755982988
+x2max     = 0.005235987755982988
+ix2_bc    = periodic
+ox2_bc    = periodic
+nx3       = 1
+x3min     = -0.5
+x3max     = 0.5
+ix3_bc    = periodic
+ox3_bc    = periodic
+
+<meshblock>
+nx1       = 32
+nx2       = 32
+nx3       = 1
+
+<time>
+evolution  = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim       = -1
+tlim       = 1.27   # YJ16 window ends at 1.256637, L2 at t = 1.26
+ndiag      = 100000
+
+<hydro>
+eos         = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver    = hllc
+
+<hydro_srcterms>
+const_accel     = true
+const_accel_val = 0.1     # = 2*omega0*etavk
+const_accel_dir = 1
+
+<shearing_box>
+qshear    = 1.5
+omega0    = 1.0
+
+<particles>
+particle_type = dust
+pusher        = imex_dust
+ppc           = 9.0       # 3 x 3 quiet-start sub-lattice per cell
+
+<dust>
+coupling      = imex
+nspecies      = 1
+taus_1        = 0.1
+dust_to_gas   = 3.0
+back_reaction = true
+deposit       = tsc
+gamma_switch  = false
+dt_cfl        = 0.5
+drag_solver   = dc1
+compensated_push = true      # compensated (Kahan) particle position update
+
+<problem>
+pgen_name  = streaming_linear
+user_hist  = true
+cold_start = yj07
+lattice    = square
+lattice_g  = 0
+rho0       = 1.0
+etavk      = 0.05
+eps        = 3.0
+kx         = 600.0
+kz         = 600.0
+omega_re   = 0.3480127322680871   # reference only (unused at t = 0)
+# eigenvector, drho_p/rho_p = 1e-6, in code units
+drhog_re   = 2.239030383144316e-11
+drhog_im   = 2.120488684667726e-11
+dugx_re    = -8.456987767725975e-09
+dugx_im    = 1.80776425400413e-09
+dugp_re    = 6.68352118415358e-09
+dugp_im    = 2.9584751038581606e-09
+dugz_re    = 8.45694399017854e-09
+dugz_im    = -1.807776052390756e-09
+drhop_re   = 3e-06
+dvpx_re    = -6.9931147800132695e-09
+dvpx_im    = 1.8647540217741237e-09
+dvpp_re    = 6.52813801750382e-09
+dvpp_im    = 3.202870373389359e-09
+dvpz_re    = 8.197745619448226e-09
+dvpz_im    = -1.166386638080255e-09
+
+<output1>
+file_type  = hst
+dt         = 0.01
+data_format = %.14e
+
+<output2>
+file_type  = phst
+dt         = 0.01
+
+<output3>
+file_type  = vtk          # deposited dust density (float64)
+variable   = dust_total_rho
+dt         = 0.02
+vtk_dbl    = true
+
+<output4>
+file_type  = vtk          # gas primitives (float64)
+variable   = hydro_w
+dt         = 0.02
+vtk_dbl    = true
+
+<output5>
+file_type  = pbin         # all particles: id, x1-x3, v1-v3 (float64; pvtk would be float32)
+precision  = double
+dt         = 0.02

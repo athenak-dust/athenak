@@ -100,8 +100,9 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
       {
         // dust always carries all three position/velocity components (in 2D r-z the
         // azimuthal velocity lives in IPVZ, matching gas IM3), plus the RK registers
-        // (x1,v1), the recorded drag rate R_j, stopping time, and mass
-        nrdata = 17;
+        // (x1,v1), the recorded drag rate R_j, stopping time, and mass; with
+        // <dust>/compensated_push also the low-order position parts (IPCX..IPCZ1)
+        nrdata = pin->GetOrAddBoolean("dust", "compensated_push", false) ? 23 : 17;
         // PGID, PTAG, PSP (species index), PLEV (cloud level), PTAGH (high word of the
         // 64-bit tag)
         nidata = 5;
