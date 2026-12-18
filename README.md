@@ -48,7 +48,7 @@ nsh_quadrature      = 256          # optional: points per bin for the NSH integr
 - `continuous_sampling = log_uniform`: `nspecies` bins of equal width in ln(t_s), equal particle numbers per ln(t_s). Each particle draws t_s uniformly in ln(t_s) inside its bin and carries the mass weight t_s^`mass_slope`/<t_s^`mass_slope`>_bin.
 - `continuous_sampling = equal_mass`: the bin edges sit at the mass quantiles, so every bin holds the same mass. Each particle draws t_s from dM/dln(t_s) ∝ t_s^`mass_slope` inside its bin (t_s^`mass_slope` uniform), and every particle has the same mass. With `mass_slope = 0` this is the same as `log_uniform`.
 - Each bin holds the mass of the distribution between its edges, made exact after placement. The draws come from a hash of the particle index and `<problem>/random_seed`, so they do not depend on the number of ranks.
-- The species id of a particle is its bin. Per-species outputs (`phst`, `dust_species`, the history) are therefore per bin, and `tau_s_N` in the printed table is the geometric bin centre. The table also prints each bin's edges. `pbin` writes every particle's own stopping time.
+- The species id of a particle is its bin. Per-species outputs (`phst`, `dust_species`, the history) are therefore per bin, and `tau_s_N` in the printed table is the geometric bin center. The table also prints each bin's edges. `pbin` writes every particle's own stopping time.
 - The drag uses each particle's own stopping time: `stopping_time_mode` defaults to `particle_static` (`species_fixed` stops the run).
 - `dust_si_unstrat` and `dust_si_strat` (including `nsh_vertical`) start every particle in the NSH equilibrium of the continuous distribution, at its own stopping time (and, with `nsh_vertical`, at its own height).
 - 3-D point particles on a uniform mesh only (`cloud_root_random = true`; no refinable clouds, SMR or AMR).
@@ -198,7 +198,7 @@ All in `<dust>` unless noted. The defaults are the validated production values; 
 | `<mesh_refinement>/ncycle_check` | (AthenaK) | cycles between refinement checks (50 is enough with self-gravity) |
 | `load_balance_cloud_weight` | 4 | block cost = cells + weight x clouds for the load balance |
 | `particle_x3_bc` | outflow (reflect at a reflecting gas wall) | dust at non-periodic x3 faces |
-| `compensated_push` | false | compensated (Kahan) summation of the particle position update (imex2+, PC2, PC2 refinable clouds): the low-order part of each position is kept in 6 extra particle fields (17 -> 23 reals per particle), so displacements far below the position's float64 spacing (linear tests: ~1e-9 of the box offset per step) are not rounded away; off: bitwise unchanged |
+| `compensated_push` | false | compensated (Kahan) summation of the particle position update (imex2+, PC2, PC2 refinable clouds): the low-order part of each position is kept in 6 extra particle fields (17 -> 23 reals per particle), so the rounding error of each update (up to half the float64 spacing of the position) is not left to add up over many steps (in linear tests it leaves a grain pattern in the deposited density); off: bitwise unchanged |
 | `<gravity>/kdk_reuse` | true | reuse the closing field at the next opening solve when mesh, phase and dust mass are unchanged |
 | `<gravity>/guess` | `extrapolate` | linear extrapolation of the last two potentials; `previous`: the last potential |
 | `<gravity>/rtol`, `max_iterations` | 1e-10, 150 | multigrid convergence |

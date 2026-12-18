@@ -7,7 +7,7 @@
 # square, so cells per wavelength = mesh/nx1 = mesh/nx2 (override on the command line, e.g.
 #     athena -i streaming_zy21_eps2_n4.athinput mesh/nx1=64 mesh/nx2=64
 # with 16^2 MeshBlocks or one block).
-# Seed: ZY21's eigenvector of the full linearisation, normalised to sum_s drho_s = 1e-6 eps rho0,
+# Seed: ZY21's eigenvector of the full linearization, normalized to sum_s drho_s = 1e-6 eps rho0,
 # in code units; each species on its own 2 x 2 sub-lattice per cell with the ZY21 App. A cold start
 # (first- and second-order shifts, <problem>/cold_start = zy21).
 # Scheme: WENO-Z, HLLC, IMEX2+ with IMEX dust coupling (drag solver dc1), CFL 0.225, TSC,
