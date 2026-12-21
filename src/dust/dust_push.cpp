@@ -66,6 +66,7 @@ TaskStatus DustGasDrag::FirstTwoImpRK(Driver *pdrive, int stage) {
 
   particles::Particles *ppar = pmy_pack->ppart;
   auto &pr = ppar->prtcl_rdata;
+  const bool comp = compensated_push;
   par_for("dust_reg_copy",DevExeSpace(),0,(ppar->nprtcl_thispack-1),
   KOKKOS_LAMBDA(const int p) {
     pr(IPX1,p)  = pr(IPX,p);
@@ -74,6 +75,11 @@ TaskStatus DustGasDrag::FirstTwoImpRK(Driver *pdrive, int stage) {
     pr(IPVY1,p) = pr(IPVY,p);
     pr(IPZ1,p)  = pr(IPZ,p);
     pr(IPVZ1,p) = pr(IPVZ,p);
+    if (comp) {
+      pr(IPCX1,p) = pr(IPCX,p);
+      pr(IPCY1,p) = pr(IPCY,p);
+      pr(IPCZ1,p) = pr(IPCZ,p);
+    }
   });
 
   return TaskStatus::complete;
@@ -116,6 +122,7 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
     auto gids = pmy_pack->gids;
     int scheme = static_cast<int>(deposit);
     bool composite_smr = UsesRefinableClouds();
+    const bool comp = compensated_push;
 
     if (br) Kokkos::deep_copy(DevExeSpace(), dmom, 0.0);
     auto &ustar_ = ustar;
@@ -209,10 +216,18 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
       pr(IPVX,p) = 2.0*vxh - vx0;
       pr(IPVY,p) = 2.0*vyh - vy0;
       pr(IPVZ,p) = 2.0*vzh - vz0;
-      pr(IPX,p) = x0 + dt*vxh;
-      pr(IPY,p) = y0 + dt*(vyh - ((is_sbox && three_d) ?
-                                  qshear_*omega0_*xh : 0.0));
-      if (three_d) pr(IPZ,p) = z0 + dt*vzh;
+      if (!comp) {
+        pr(IPX,p) = x0 + dt*vxh;
+        pr(IPY,p) = y0 + dt*(vyh - ((is_sbox && three_d) ?
+                                    qshear_*omega0_*xh : 0.0));
+        if (three_d) pr(IPZ,p) = z0 + dt*vzh;
+      } else {
+        // PC2 moves the particles once, in stage 2: IPCX.. still hold the stage-start parts
+        CompensatedDrift(pr, p, IPX, IPCX, x0, pr(IPCX,p), dt*vxh);
+        CompensatedDrift(pr, p, IPY, IPCY, y0, pr(IPCY,p),
+                         dt*(vyh - ((is_sbox && three_d) ? qshear_*omega0_*xh : 0.0)));
+        if (three_d) CompensatedDrift(pr, p, IPZ, IPCZ, z0, pr(IPCZ,p), dt*vzh);
+      }
 
       // Preserve the midpoint for diagnostics and deposit the direct actual drag
       // impulse, never a residual inferred from the total velocity change.
@@ -258,6 +273,13 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
   bool is_strat = is_stratified;
   Real qshear_ = qshear;
   Real omega0_ = omega0;
+  const bool comp = compensated_push;
+  if (comp && gam0 + gam1 != 1.0) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<dust>/compensated_push needs gam0 + gam1 = 1 (stage " << stage << ")"
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 
   par_for("dust_push",DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
     Real x_old  = pr(IPX,p);
@@ -289,10 +311,25 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
     // position drift: azimuthal transport includes the background shear -q*Omega*x
     Real ydot = vy_old;
     if (is_sbox && three_d) {ydot -= qshear_*omega0_*x_old;}
-    pr(IPX,p) = gam0*x_old + gam1*pr(IPX1,p) + beta_dt*vx_old;
-    pr(IPY,p) = gam0*y_old + gam1*pr(IPY1,p) + beta_dt*ydot;
-    if (three_d) {
-      pr(IPZ,p) = gam0*z_old + gam1*pr(IPZ1,p) + beta_dt*vz_old;
+    if (!comp) {
+      pr(IPX,p) = gam0*x_old + gam1*pr(IPX1,p) + beta_dt*vx_old;
+      pr(IPY,p) = gam0*y_old + gam1*pr(IPY1,p) + beta_dt*ydot;
+      if (three_d) {
+        pr(IPZ,p) = gam0*z_old + gam1*pr(IPZ1,p) + beta_dt*vz_old;
+      }
+    } else {
+      // the same update with gam0 + gam1 = 1 written as x1 + [gam0*(x - x1) + beta*dt*v]:
+      // the bracket holds small numbers only ((x - x1) is exact, the low-order parts are
+      // added to it), and its one addition to the large x1 is compensated
+      CompensatedDrift(pr, p, IPX, IPCX, pr(IPX1,p), pr(IPCX1,p),
+                       gam0*((x_old - pr(IPX1,p)) + (pr(IPCX,p) - pr(IPCX1,p))) + beta_dt*vx_old);
+      CompensatedDrift(pr, p, IPY, IPCY, pr(IPY1,p), pr(IPCY1,p),
+                       gam0*((y_old - pr(IPY1,p)) + (pr(IPCY,p) - pr(IPCY1,p))) + beta_dt*ydot);
+      if (three_d) {
+        CompensatedDrift(pr, p, IPZ, IPCZ, pr(IPZ1,p), pr(IPCZ1,p),
+                         gam0*((z_old - pr(IPZ1,p)) + (pr(IPCZ,p) - pr(IPCZ1,p))) +
+                         beta_dt*vz_old);
+      }
     }
   });
 

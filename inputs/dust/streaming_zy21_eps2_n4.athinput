@@ -1,0 +1,172 @@
+# AthenaK input: the multi-species linear streaming instability of Zhu & Yang (2021, MNRAS 501,
+# 467), Table 1, case eps = 2, N_sp = 4: T_s in [0.001, 0.1] (q = -3.5), K_x = K_z = 60;
+# s = 0.1694252 Omega (Table 1: 0.169425), omega_R = 0.415208.  Problem generator
+# streaming_linear_multi (src/pgen/tests/); legacy species keys <dust>/taus_s, <problem>/eps_s.
+#
+# Units Omega = c_s = rho0 = 1, eta v_K = 0.05, so k = K/0.05 = 1200.  The box is ONE wavelength
+# square, so cells per wavelength = mesh/nx1 = mesh/nx2 (override on the command line, e.g.
+#     athena -i streaming_zy21_eps2_n4.athinput mesh/nx1=64 mesh/nx2=64
+# with 16^2 MeshBlocks or one block).
+# Seed: ZY21's eigenvector of the full linearization, normalized to sum_s drho_s = 1e-6 eps rho0,
+# in code units; each species on its own 2 x 2 sub-lattice per cell with the ZY21 App. A cold start
+# (first- and second-order shifts, <problem>/cold_start = zy21).
+# Scheme: WENO-Z, HLLC, IMEX2+ with IMEX dust coupling (drag solver dc1), CFL 0.225, TSC,
+# compensated particle position update.  tlim = 2 e-folding times.  (The method-paper ZY21 suite
+# of 2026-11-30 used CFL 0.25, drag_solver = local and no compensated push.)
+# Diagnostics: user_hist = true projects all eight fields onto the mode (<basename>.user.hst);
+# float64 vtk of hydro_w and dust_total_rho, float64 pbin of all particles.
+
+<comment>
+problem   = ZY21 multi-species linear streaming instability, eps2_n4
+
+<job>
+basename  = zy21_eps2_n4
+
+<mesh>
+nghost    = 3
+nx1       = 32            # = cells per wavelength (override)
+x1min     = -0.002617993877991494
+x1max     = 0.002617993877991494
+ix1_bc    = periodic
+ox1_bc    = periodic
+nx2       = 32
+x2min     = -0.002617993877991494
+x2max     = 0.002617993877991494
+ix2_bc    = periodic
+ox2_bc    = periodic
+nx3       = 1
+x3min     = -0.5
+x3max     = 0.5
+ix3_bc    = periodic
+ox3_bc    = periodic
+
+<meshblock>
+nx1       = 16
+nx2       = 16
+nx3       = 1
+
+<time>
+evolution  = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim       = -1
+tlim       = 11.8
+ndiag      = 100000
+
+<hydro>
+eos         = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver     = hllc
+
+<hydro_srcterms>
+const_accel     = true
+const_accel_val = 0.1     # = 2*omega0*etavk
+const_accel_dir = 1
+
+<shearing_box>
+qshear    = 1.5
+omega0    = 1.0
+
+<particles>
+particle_type = dust
+pusher        = imex_dust
+ppc           = 16.0      # 4 per species x 4 species
+
+<dust>
+coupling      = imex
+nspecies      = 4
+taus_1       = 0.0020811388300841895
+taus_2       = 0.00658113883008419
+taus_3       = 0.020811388300841897
+taus_4       = 0.0658113883008419
+dust_to_gas   = 2.0
+back_reaction = true
+deposit       = tsc
+gamma_switch  = false
+dt_cfl        = 0.5
+drag_solver   = dc1
+compensated_push = true
+
+<problem>
+pgen_name  = streaming_linear_multi
+cold_start = zy21
+lattice    = square
+user_hist  = true
+rho0       = 1.0
+etavk      = 0.05
+eps        = 2.0
+kx         = 1200.0
+kz         = 1200.0
+omega_re   = 0.41520802613104074   # reference only
+growth_s   = 0.169425153293536   # reference only
+drhog_re   = 1.459178214257716e-11
+drhog_im   = -1.553393396474336e-12
+dugx_re    = -9.863572304268554e-09
+dugx_im    = 7.932966532756463e-09
+dugp_re    = 1.2305238053278531e-08
+dugp_im    = 5.021993016339991e-09
+dugz_re    = 9.863564979771972e-09
+dugz_im    = -7.932963669487336e-09
+# species 1: T_s = 0.00208114, eps_1 = 0.172951
+eps_1        = 0.17295098000864953
+drhop_re_1   = -1.5717073409200976e-08
+drhop_im_1   = -1.2973505141005694e-08
+dvpx_re_1   = -9.799952233173898e-09
+dvpx_im_1   = 7.961916597353401e-09
+dvpp_re_1   = 1.2316679322520957e-08
+dvpp_im_1   = 4.998179143044706e-09
+dvpz_re_1   = 9.85121545641867e-09
+dvpz_im_1   = -7.94117453623325e-09
+# species 2: T_s = 0.00658114, eps_2 = 0.307555
+eps_2        = 0.30755516669543476
+drhop_re_2   = -1.1100481087951503e-07
+drhop_im_2   = -1.1975654418020808e-07
+dvpx_re_2   = -9.671613620513751e-09
+dvpx_im_2   = 8.01204920647604e-09
+dvpp_re_2   = 1.2334962146085316e-08
+dvpp_im_2   = 4.961125000070433e-09
+dvpz_re_2   = 9.833933820007425e-09
+dvpz_im_2   = -7.947200200122751e-09
+# species 3: T_s = 0.0208114, eps_3 = 0.546919
+eps_3        = 0.5469190203855802
+drhop_re_3   = 1.2775453503515382e-06
+drhop_im_3   = -3.7371402221267653e-07
+dvpx_re_3   = -9.352838651906711e-09
+dvpx_im_3   = 8.070162862465496e-09
+dvpp_re_3   = 1.2337024375454879e-08
+dvpp_im_3   = 4.975119978906275e-09
+dvpz_re_3   = 9.863607586106809e-09
+dvpz_im_3   = -7.861554873901103e-09
+# species 4: T_s = 0.0658114, eps_4 = 0.972575
+eps_4        = 0.9725748329103354
+drhop_re_4   = 8.491765339371774e-07
+drhop_im_4   = 5.064440715338904e-07
+dvpx_re_4   = -9.211875411219918e-09
+dvpx_im_4   = 7.45509247444387e-09
+dvpp_re_4   = 1.1653241767448618e-08
+dvpp_im_4   = 6.246470609357202e-09
+dvpz_re_4   = 1.0598880695020658e-08
+dvpz_im_4   = -6.460769482129176e-09
+
+<output1>
+file_type  = hst
+dt         = 0.011800000000000001
+data_format = %.14e
+
+<output2>
+file_type  = vtk
+variable   = dust_total_rho
+dt         = 0.23600000000000002
+vtk_dbl    = true
+
+<output3>
+file_type  = vtk
+variable   = hydro_w
+dt         = 0.23600000000000002
+vtk_dbl    = true
+
+<output4>
+file_type  = pbin
+precision  = double
+dt         = 1.1800000000000002

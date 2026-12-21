@@ -109,10 +109,15 @@ struct CloudPC2Push<LeafTraversal> {   // 2-D r-z: azimuth = IPVZ, no y drift, n
   template <class PR>
   KOKKOS_INLINE_FUNCTION
   static void Drift(const PR &pr, const int p, const Real x0[3], const Real xh[3], const Real vh[3],
-                    const Real dt, const bool, const Real, const Real) {
-    pr(IPX,p) = x0[0] + dt*vh[0];
-    pr(IPY,p) = x0[1] + dt*vh[1];
+                    const Real dt, const bool, const Real, const Real, const bool comp) {
     (void)xh;
+    if (!comp) {
+      pr(IPX,p) = x0[0] + dt*vh[0];
+      pr(IPY,p) = x0[1] + dt*vh[1];
+    } else {   // (IPCX.. still hold the stage-start low parts: PC2 moves once, in stage 2)
+      CompensatedDrift(pr, p, IPX, IPCX, x0[0], pr(IPCX,p), dt*vh[0]);
+      CompensatedDrift(pr, p, IPY, IPCY, x0[1], pr(IPCY,p), dt*vh[1]);
+    }
   }
 };
 template <>
@@ -150,10 +155,18 @@ struct CloudPC2Push<LeafTraversal3D> {   // 3-D: shearing box x-y, vertical grav
   template <class PR>
   KOKKOS_INLINE_FUNCTION
   static void Drift(const PR &pr, const int p, const Real x0[3], const Real xh[3], const Real vh[3],
-                    const Real dt, const bool is_sbox, const Real qshear_, const Real omega0_) {
-    pr(IPX,p) = x0[0] + dt*vh[0];
-    pr(IPY,p) = x0[1] + dt*(vh[1] - (is_sbox ? qshear_*omega0_*xh[0] : 0.0));
-    pr(IPZ,p) = x0[2] + dt*vh[2];
+                    const Real dt, const bool is_sbox, const Real qshear_, const Real omega0_,
+                    const bool comp) {
+    if (!comp) {
+      pr(IPX,p) = x0[0] + dt*vh[0];
+      pr(IPY,p) = x0[1] + dt*(vh[1] - (is_sbox ? qshear_*omega0_*xh[0] : 0.0));
+      pr(IPZ,p) = x0[2] + dt*vh[2];
+    } else {   // (IPCX.. still hold the stage-start low parts: PC2 moves once, in stage 2)
+      CompensatedDrift(pr, p, IPX, IPCX, x0[0], pr(IPCX,p), dt*vh[0]);
+      CompensatedDrift(pr, p, IPY, IPCY, x0[1], pr(IPCY,p),
+                       dt*(vh[1] - (is_sbox ? qshear_*omega0_*xh[0] : 0.0)));
+      CompensatedDrift(pr, p, IPZ, IPCZ, x0[2], pr(IPCZ,p), dt*vh[2]);
+    }
   }
 };
 
@@ -1461,6 +1474,7 @@ void DustGasDrag::CloudAdvanceT(const LTT &lt) {
   const bool br = back_reaction;
   const bool is_sbox = is_shearing_box, is_strat = is_stratified;
   const Real qshear_ = qshear, omega0_ = omega0, aphi = const_accel_phi;
+  const bool comp = compensated_push;
   auto &dmom_ = dmom;
   if constexpr (A::kDim == 3) {
     // the gas is sampled in its t^n orbital-advection frame (the remap runs after this
@@ -1501,7 +1515,7 @@ void DustGasDrag::CloudAdvanceT(const LTT &lt) {
     pr(IPVX,p) = 2.0*vh[0] - v0[0];
     pr(IPVY,p) = 2.0*vh[1] - v0[1];
     pr(IPVZ,p) = 2.0*vh[2] - v0[2];
-    PU::Drift(pr, p, x0, xh, vh, dt, is_sbox, qshear_, omega0_);
+    PU::Drift(pr, p, x0, xh, vh, dt, is_sbox, qshear_, omega0_, comp);
     pr(IPX1,p) = xh[0]; pr(IPY1,p) = xh[1]; pr(IPZ1,p) = xh[2];
     const Real dvx_drag = dt*(ug[0]-vh[0])/pr(IPTS,p);
     const Real dvy_drag = dt*(ug[1]-vh[1])/pr(IPTS,p);
