@@ -13,10 +13,20 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <climits>
 #include <limits>
 
 #include "athena.hpp"
+#include "globals.hpp"
 #include "io_wrapper.hpp"
+
+// Largest count of one MPI-IO call (the count is an int).  A test build may lower it
+// (-DATHENAK_IO_MAX_COUNT=...) to exercise the split write paths with small data.
+#ifndef ATHENAK_IO_MAX_COUNT
+#define ATHENAK_IO_MAX_COUNT 2147483647
+#endif
+static_assert(ATHENAK_IO_MAX_COUNT >= 1 && ATHENAK_IO_MAX_COUNT <= INT_MAX,
+              "ATHENAK_IO_MAX_COUNT must be in [1, INT_MAX]");
 
 //----------------------------------------------------------------------------------------
 //! \fn int IOWrapper::Open(const char* fname, FileMode rw)
@@ -48,7 +58,6 @@ int IOWrapper::Open(const char* fname, FileMode rw, bool single_file_per_rank) {
         break;
       case FileMode::write:
         mpi_mode = MPI_MODE_WRONLY | MPI_MODE_CREATE;
-        MPI_File_delete(fname, MPI_INFO_NULL); // truncation
         break;
       case FileMode::append:
         mpi_mode = MPI_MODE_WRONLY | MPI_MODE_APPEND;
@@ -68,6 +77,19 @@ int IOWrapper::Open(const char* fname, FileMode rw, bool single_file_per_rank) {
                 << std::endl << "File '" << fname << "' could not be opened"
                 << std::endl;
       std::exit(EXIT_FAILURE);
+    }
+    // truncate collectively
+    if (rw == FileMode::write) {
+      errcode = MPI_File_set_size(fh_, 0);
+      if (errcode != MPI_SUCCESS) {
+        char msg[MPI_MAX_ERROR_STRING];
+        int resultlen;
+        MPI_Error_string(errcode, msg, &resultlen);
+        Kokkos::printf("%.*s\n", resultlen, msg);
+        MPI_Abort(comm_, 1);
+      }
+      // ensure all ranks have truncated the file before writing
+      MPI_Barrier(comm_);
     }
   } else {
     FILE* local_fh;
@@ -651,4 +673,71 @@ IOWrapperSizeT IOWrapper::GetSize(bool single_file_per_rank) {
   const auto size = ftello(stream);
   if (size < 0 || fseeko(stream, position, SEEK_SET) != 0) std::exit(EXIT_FAILURE);
   return static_cast<IOWrapperSizeT>(size);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn bool IOWrapper::CountAboveLimit()
+//! \brief true if cnt exceeds ATHENAK_IO_MAX_COUNT on any rank (MPI_Allreduce over the
+//! communicator of the file).  A writer that splits its data into several collective
+//! calls when cnt is too large must take the decision from this, not from its own count:
+//! ranks on different paths issue different numbers of collective calls and the write
+//! hangs.  Always false for files written with fwrite (no MPI, or single_file_per_rank).
+
+bool IOWrapper::CountAboveLimit(IOWrapperSizeT cnt, bool single_file_per_rank) {
+#if MPI_PARALLEL_ENABLED
+  if (single_file_per_rank) return false;
+  int above = (cnt > static_cast<IOWrapperSizeT>(ATHENAK_IO_MAX_COUNT)) ? 1 : 0;
+  MPI_Allreduce(MPI_IN_PLACE, &above, 1, MPI_INT, MPI_MAX, comm_);
+  return above != 0;
+#else
+  (void)cnt; (void)single_file_per_rank;
+  return false;
+#endif
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn bool IOWrapper::Write_blocks_at_all()
+//! \brief writes the nblk blocks of blksize bytes in buf at offset.  One call per rank if
+//! the data of every rank fits one MPI-IO call (collective if every rank has a block),
+//! else one call per block (collective while every rank has a block left).  nmin / nmax:
+//! fewest / most blocks on any rank.  A block larger than one MPI-IO call is refused.
+//! Collective: every rank calls it, with the same nmin and nmax.  Returns false if a
+//! write failed on this rank.
+
+bool IOWrapper::Write_blocks_at_all(const char *buf, IOWrapperSizeT blksize, int nblk,
+                                    int nmin, int nmax, IOWrapperSizeT offset,
+                                    bool single_file_per_rank) {
+  if (CountAboveLimit(blksize, single_file_per_rank)) {
+    if (global_variable::my_rank == 0) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "an output block of " << blksize << " bytes is larger "
+                << "than one MPI-IO write" << std::endl;
+    }
+    std::exit(EXIT_FAILURE);
+  }
+  bool ok = true;
+  const IOWrapperSizeT nbytes = blksize*nblk;
+  if (!CountAboveLimit(nbytes, single_file_per_rank)) {
+    if (nmin > 0) {
+      ok = (Write_any_type_at_all(buf, nbytes, offset, "byte", single_file_per_rank)
+            == nbytes);
+    } else if (nblk > 0) {
+      ok = (Write_any_type_at(buf, nbytes, offset, "byte", single_file_per_rank)
+            == nbytes);
+    }
+  } else {
+    for (int m = 0; m < nmax; ++m) {
+      const IOWrapperSizeT off = m*blksize;
+      if (m < nmin) {
+        std::size_t n = Write_any_type_at_all(buf + off, blksize, offset + off, "byte",
+                                              single_file_per_rank);
+        ok = ok && (n == blksize);
+      } else if (m < nblk) {
+        std::size_t n = Write_any_type_at(buf + off, blksize, offset + off, "byte",
+                                          single_file_per_rank);
+        ok = ok && (n == blksize);
+      }
+    }
+  }
+  return ok;
 }

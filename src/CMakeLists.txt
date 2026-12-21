@@ -33,9 +33,22 @@ add_executable(
         coordinates/coordinates.cpp
         coordinates/excision.cpp
 
+        cyclic_zoom/cyclic_zoom.cpp
+        cyclic_zoom/zoom_criteria.cpp
+        cyclic_zoom/zoom_data.cpp
+        cyclic_zoom/zoom_datablock.cpp
+        cyclic_zoom/zoom_fluxes.cpp
+        cyclic_zoom/zoom_loadbalance.cpp
+        cyclic_zoom/zoom_mesh.cpp
+        cyclic_zoom/zoom_refinement.cpp
+        cyclic_zoom/zoom_region.cpp
+        cyclic_zoom/zoom_restart.cpp
+        cyclic_zoom/zoom_srcterms.cpp
+
         diffusion/ambipolar.cpp
         diffusion/conduction.cpp
         diffusion/resistivity.cpp
+        diffusion/sts_rkl2.cpp
         diffusion/viscosity.cpp
 
         driver/driver.cpp
@@ -78,7 +91,6 @@ add_executable(
         dust/dust_cloud3d.cpp
         dust/dust_imex3d.cpp
         dust/dust_imex3d_dc.cpp
-        dust/dust_cloud2d_dc.cpp
         dust/dust_gravity.cpp
         dust/dust_gravity_points.cpp
         dust/dust_halo.cpp
@@ -112,10 +124,14 @@ add_executable(
         geodesic-grid/spherical_grid.cpp
         geodesic-grid/gauss_legendre.cpp
 
+        gravity/gravity.cpp
+        gravity/mg_gravity.cpp
+
         hydro/hydro.cpp
         hydro/hydro_fluxes.cpp
         hydro/hydro_fofc.cpp
         hydro/hydro_newdt.cpp
+        hydro/hydro_sts.cpp
         hydro/hydro_tasks.cpp
         hydro/hydro_update.cpp
 
@@ -131,12 +147,18 @@ add_executable(
         mesh/mesh_refinement.cpp
         mesh/refinement_criteria.cpp
 
+        multigrid/multigrid.cpp
+        multigrid/multigrid_bvals.cpp
+        multigrid/multigrid_driver.cpp
+        multigrid/multigrid_tasks.cpp
+
         mhd/mhd.cpp
         mhd/mhd_corner_e.cpp
         mhd/mhd_ct.cpp
         mhd/mhd_fluxes.cpp
         mhd/mhd_fofc.cpp
         mhd/mhd_newdt.cpp
+        mhd/mhd_sts.cpp
         mhd/mhd_tasks.cpp
         mhd/mhd_update.cpp
 
@@ -167,6 +189,7 @@ add_executable(
         pgen/tests/advection.cpp
         pgen/tests/cpaw.cpp
         pgen/tests/cshock.cpp
+        pgen/tests/divb_amr.cpp
         pgen/tests/diffusion.cpp
         pgen/tests/dust_damping.cpp
         pgen/tests/dust_nsh.cpp
@@ -188,6 +211,9 @@ add_executable(
         pgen/tests/rad_linear_wave.cpp
         pgen/tests/z4c_boosted_puncture.cpp
         pgen/tests/z4c_linear_wave.cpp
+        pgen/tests/jeans_wave.cpp
+        pgen/tests/binary_gravity.cpp
+        pgen/tests/be_collapse.cpp
 
         pgen/unit_tests/eos_compose.cpp
         pgen/unit_tests/gauss_legendre.cpp
@@ -228,7 +254,9 @@ add_executable(
         utils/tov/tov.cpp
         utils/tr_table.cpp
         utils/cart_grid.cpp
+        utils/watchdog.cpp
         utils/spherical_surface.cpp
+
 
         z4c/compact_object_tracker.cpp
         z4c/fastflow.cpp
@@ -246,6 +274,7 @@ add_executable(
         z4c/z4c_wave_extr.cpp
         z4c/z4c_amr.cpp
         z4c/cce/cce.cpp
+        z4c/driftcontrol/driftcontrol.cpp
 )
 
 # (hidden key <gravity>/test_gpu_assembly) the irregular self-gravity rows on the device: compiled

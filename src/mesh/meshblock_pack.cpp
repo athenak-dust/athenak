@@ -17,6 +17,8 @@
 #include "driver/driver.hpp"
 #include "hydro/hydro.hpp"
 #include "mhd/mhd.hpp"
+#include "shearing_box/shearing_box.hpp"
+#include "shearing_box/orbital_advection.hpp"
 #include "ion-neutral/ion-neutral.hpp"
 #include "coordinates/adm.hpp"
 #include "z4c/tmunu.hpp"
@@ -33,6 +35,7 @@
 #include "gravity/self_gravity.hpp"
 #include "units/units.hpp"
 #include "meshblock_pack.hpp"
+#include "gravity/gravity.hpp"
 
 //----------------------------------------------------------------------------------------
 // MeshBlockPack constructor:
@@ -48,6 +51,9 @@ MeshBlockPack::MeshBlockPack(Mesh *pm, int igids, int igide) :
   tl_map.insert(std::make_pair("before_stagen",std::make_shared<TaskList>()));
   tl_map.insert(std::make_pair("stagen",std::make_shared<TaskList>()));
   tl_map.insert(std::make_pair("after_stagen",std::make_shared<TaskList>()));
+  tl_map.insert(std::make_pair("before_parabolic_stagen",std::make_shared<TaskList>()));
+  tl_map.insert(std::make_pair("parabolic_stagen",std::make_shared<TaskList>()));
+  tl_map.insert(std::make_pair("after_parabolic_stagen",std::make_shared<TaskList>()));
 }
 
 //----------------------------------------------------------------------------------------
@@ -151,6 +157,18 @@ void MeshBlockPack::AddPhysics(ParameterInput *pin) {
     pionn = new ion_neutral::IonNeutral(this, pin);   // construct new MHD object
     if (pin->DoesBlockExist("hydro") && pin->DoesBlockExist("mhd") &&
         !(pin->DoesBlockExist("adm")) && !(pin->DoesBlockExist("z4c")) ) {
+      // the ion-neutral task list has no shearing-box / orbital-advection tasks, but
+      // InitRecv of Hydro and MHD would post their receives (3-D or r-phi shearing box)
+      auto sbox = [this](auto *p) {
+        return p != nullptr && (pmesh->three_d || p->shearing_box_r_phi);
+      };
+      if (sbox(phydro->porb_u) || sbox(phydro->psbox_u) ||
+          sbox(pmhd->porb_u) || sbox(pmhd->psbox_u)) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "<ion-neutral> does not support shearing-box "
+                  << "boundaries or orbital advection in 3-D" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
       pionn->AssembleIonNeutralTasks(tl_map);
       nphysics++;
     } else {
@@ -267,12 +285,74 @@ void MeshBlockPack::AddPhysics(ParameterInput *pin) {
     pdust = nullptr;
   }
 
-  // Optional composite self-gravity. Merely having an old <gravity> block does
-  // not enable it; disabled runs retain their existing tasks and update path.
-  if (pin->DoesBlockExist("gravity") && pin->GetOrAddBoolean("gravity", "enabled", false)) {
-    pgrav = new gravity::SelfGravity(this, pin);
+  // (11) GRAVITY: our self-gravity (gravity::SelfGravity, pgrav; <gravity>/enabled) and
+  // upstream's multigrid gravity (gravity::Gravity, pmggrav).  Merely having an old
+  // <gravity> block enables neither; disabled runs retain their existing tasks and update
+  // path.  pmggrav is built only when <hydro_srcterms>/self_gravity or
+  // <mhd_srcterms>/self_gravity is true (for an existing <hydro> or <mhd> block):
+  // upstream builds it for any <gravity> block, which our self-gravity inputs also have.
+  // These switches are read without adding parameters.  The two solvers cannot run
+  // together.  The parsed switches are compared over all ranks before either
+  // constructor's collective communication (per-rank restart files are parsed
+  // separately).
+  {
+    const bool sg_on = pin->DoesBlockExist("gravity") &&
+                       pin->GetOrAddBoolean("gravity", "enabled", false);
+    auto sg_term = [pin](const char *phys, const char *blk) {
+      return pin->DoesBlockExist(phys) && pin->DoesBlockExist(blk) &&
+             pin->DoesParameterExist(blk, "self_gravity") &&
+             pin->GetBoolean(blk, "self_gravity");
+    };
+    const bool mg_hydro = sg_term("hydro", "hydro_srcterms");
+    const bool mg_mhd = sg_term("mhd", "mhd_srcterms");
+    const bool mg_on = mg_hydro || mg_mhd;
+#if MPI_PARALLEL_ENABLED
+    const int bits = (sg_on ? 1 : 0) | (mg_hydro ? 2 : 0) | (mg_mhd ? 4 : 0) |
+                     (pin->DoesBlockExist("gravity") ? 8 : 0);
+    int bmin = bits, bmax = bits;
+    MPI_Allreduce(MPI_IN_PLACE, &bmin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &bmax, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (bmin != bmax) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "the gravity switches (<gravity> block, "
+                << "<gravity>/enabled, <hydro_srcterms>/<mhd_srcterms> self_gravity) "
+                << "differ between ranks"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+#endif
+    if (mg_on && sg_on) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<hydro_srcterms>/<mhd_srcterms> self_gravity = true "
+                << "(multigrid gravity) and <gravity>/enabled = true (dust-module "
+                << "self-gravity) cannot be used together" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    // the multigrid gravity takes its density (and the source term its mass flux) from
+    // MHD whenever MHD exists, so with two fluids it would ignore the neutral gas
+    if (mg_on && pin->DoesBlockExist("hydro") && pin->DoesBlockExist("mhd")) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "multigrid self-gravity (<hydro_srcterms>/<mhd_srcterms> "
+                << "self_gravity) is not supported with two fluids (<ion-neutral>)"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (mg_on && !pin->DoesBlockExist("gravity")) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "self_gravity source term enabled, but the <gravity> "
+                << "block of the multigrid gravity solver is missing" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (sg_on) {
+      pgrav = new gravity::SelfGravity(this, pin);
+    }
+    if (mg_on) {
+      pmggrav = new gravity::Gravity(this, pin);
+      nphysics++;
+    } else {
+      pmggrav = nullptr;
+    }
   }
-
   // Check that at least ONE is requested and initialized.
   // Error if there are no physics blocks in the input file.
   if (nphysics == 0) {

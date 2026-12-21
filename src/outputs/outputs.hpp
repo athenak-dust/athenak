@@ -24,7 +24,7 @@
     #error NHISTORY > NREDUCTION in outputs.hpp
 #endif
 
-#define NOUTPUT_CHOICES 166
+#define NOUTPUT_CHOICES 167
 // choices for output variables used in <ouput> blocks in input file
 // TO ADD MORE CHOICES:
 //   - add more strings to array below, change NOUTPUT_CHOICES above appropriately
@@ -112,7 +112,9 @@ static const char *var_choice[NOUTPUT_CHOICES] = {
   // in the input keys), dust_sN_rho, dust_sN_mom1..3.  The single-species names
   // dust_sN_rho, dust_sN_mom (three components), dust_sN_mom1..3 are matched by
   // DustSpeciesVariable below (and checked as 165).
-  "dust_species"
+  "dust_species",
+  // Multigrid gravity potential (166; upstream gravity::Gravity, pmggrav)
+  "grav_phi"
 };
 
 // (names provisional) dust_species: 0; dust_sN_rho, dust_sN_mom,
@@ -261,6 +263,12 @@ class BaseTypeOutput {
   // unless <outputN>/dust_total = false; auto_dust_note says why a hydro bin output has none
   bool auto_dust_total = false;
   std::string auto_dust_note;
+  // the output writes the multigrid gravity potential grav_phi.  Before the first solve
+  // of a run (the initial outputs) phi is not solved yet: the Driver skips such a frame
+  // (SkipOutputFile, warning once per output block); the final outputs solve again for
+  // the final mesh if the last cycle regridded after its last solve
+  bool needs_mg_phi = false;
+  bool mg_phi_skip_warned = false;
   DvceArray5D<Real> dust_total_var;
 
   // function which computes derived output variables like vorticity and current density
@@ -269,6 +277,8 @@ class BaseTypeOutput {
   // virtual functions may be over-ridden in derived classes
   virtual void LoadOutputData(Mesh *pm);
   virtual void WriteOutputFile(Mesh *pm, ParameterInput *pin) = 0;
+  // no file for this frame: file_number and last_time advance as in WriteOutputFile
+  void SkipOutputFile(Mesh *pm, ParameterInput *pin);
 
   // Functions to detect big endian machine, and to byte-swap 32-bit words.  The vtk
   // legacy format requires data to be stored as big-endian.
@@ -437,7 +447,7 @@ class ParticleBinaryOutput : public BaseTypeOutput {
                                                     std::uint64_t)> &sink);
  protected:
   bool compress_ = false;           // hidden <outputN>/test_pbin_compress = shuffle_deflate
-  std::uint64_t chunk_rows_ = 0;     // rows per compressed chunk (test_pbin_chunk_rows)
+  std::uint64_t chunk_rows_ = 0;     // rows per compressed chunk (kChunkRowsDefault)
   DvceArray1D<int> active_;          // indices of this rank's active rows (mass != 0)
   int nactive_ = 0;                  // number of them
   long long nzero_ = 0;              // zero-mass rows left out (this rank)
@@ -527,6 +537,7 @@ class SphericalSurfaceOutput : public BaseTypeOutput {
   void WriteOutputFile(Mesh *pm, ParameterInput *pin) override;
  private:
   SphericalSurface *psurf;
+  bool dump_weights;  // write the quadrature weight of each point to file
 };
 //----------------------------------------------------------------------------------------
 //! \class EventLogOutput

@@ -9,6 +9,7 @@
 //! density rho* = rho0 (U + s)/s between two shocks moving outward at speed s, where
 //! s (s + U) = cs^2.  The initial condition is the exact solution at time t0 (t0 = 0 gives
 //! the bare collision), set as exact cell averages of density and momentum.
+//! <problem> keys: U and xc (required), t0 (default 0), rho0 (default 1).
 
 #include <cmath>
 #include <iostream>

@@ -36,13 +36,12 @@ reconstruct = wenoz
 rsolver = hlle
 <gravity>
 enabled = true
-setup = distributed
 four_pi_G = 50
 rtol = 1e-11
 <problem>
 pgen_name = self_gravity_wave
-mode = jeans
-amp = 1e-6
+mode = jeans  # linear Jeans mode
+amp = 1e-6  # relative density amplitude
 user_hist = true
 <output1>
 file_type = hst

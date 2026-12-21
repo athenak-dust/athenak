@@ -50,20 +50,17 @@ rsolver = hlle
 <particles>
 particle_type = dust
 pusher = imex_dust
-ppc = 1
 
 <dust>
 coupling = imex
 nspecies = 1
-taus_1 = 0.1
+tau_s_1 = 0.1
+epsilon_1 = 1       # dust-to-gas ratio
+ppc_1 = 1           # particles per cell
 back_reaction = true
 deposit = tsc
 drag_solver = local
-experimental_static_smr = true
-experimental_3d = true
-experimental_mpi = true
-experimental_smr_transfer = refinable_cloud
-cloud_p1_split = true
+amr_pic = refinable_cloud
 cloud_merge = false
 cloud_resample = false
 
@@ -71,7 +68,6 @@ cloud_resample = false
 pgen_name = dusty_wave_amr
 user_hist = true
 rho0 = 1
-eps_1 = 1
-cloud_root_random = true
-root_placement = lattice
-amp = 1e-6
+cloud_root_random = true  # root parents split to the leaves as refinable clouds
+root_placement = lattice  # root parents on a lattice
+amp = 1e-6  # gas velocity amplitude, in units of cs

@@ -33,7 +33,7 @@
 //!
 //! Workspaces live in global memory, one per team slot, in two buckets of patch sizes (at
 //! most 64 clouds, more than 64) sized from the largest patch of the bucket; the number of
-//! slots is limited by <dust>/cloud_resample_device_mem_mb and by half of the free device memory
+//! slots is limited by <dust>/test_cloud_resample_device_mem_mb and by half of the free device memory
 //! at the time of the allocation (CUDA/HIP; the result does not depend on the number of slots,
 //! only the parallelism does).  The per-patch sizes (clouds,
 //! CSR entries, distinct leaves) are computed on the device; only these few integers per
@@ -80,7 +80,7 @@ double WorkspaceBudget(const int mem_mb, const char *what) {
   std::cout << "# device resampling (rank " << global_variable::my_rank << "): " << what
             << " workspace limited to " << static_cast<long long>(b/1048576.0) << " MB by the free"
             << " device memory (" << static_cast<long long>(avail/1048576.0) << " MB free, "
-            << "cloud_resample_device_mem_mb = " << mem_mb << ")" << std::endl;
+            << "test_cloud_resample_device_mem_mb = " << mem_mb << ")" << std::endl;
   return b;
 }
 
@@ -88,7 +88,7 @@ using Policy = Kokkos::TeamPolicy<DevExeSpace>;
 using Member = Policy::member_type;
 // large patches: up to 512 threads per team, registers limited accordingly
 using PolicyWide = Kokkos::TeamPolicy<DevExeSpace, Kokkos::LaunchBounds<512, 1>>;
-// cloud_resample_device_wide_team = 1024: teams of up to 1024 threads
+// test_cloud_resample_device_wide_team = 1024: teams of up to 1024 threads
 using PolicyWider = Kokkos::TeamPolicy<DevExeSpace, Kokkos::LaunchBounds<1024, 1>>;
 // a step search along one null vector is split in this many chunks (32, so that
 // 2 x 8 x 32 threads of a 1024-thread team share the scan; the chunks are merged in

@@ -14,6 +14,13 @@
 //! of the run. Errors in the mean gas and per-species dust velocities, and the change
 //! in total (gas+dust) momentum -- which must be conserved to round-off -- are written
 //! to "dust_damping-errs.dat".
+//!
+//! <problem> keys: rho0 (gas density, default 1), vgas0 (initial gas x-velocity, default 0),
+//! pgas (gas pressure for an ideal EOS, default 1), v0 (default 1) and vd_1..N (initial
+//! dust x-velocity of species N, default the staircase v0*N/nspecies), lattice (all
+//! particles at the cell centers, default true; false: random positions), lat_nx1, lat_nx2,
+//! lat_nx3 (with lattice = false and one species: a uniform lattice of lat_nx1 x lat_nx2
+//! x lat_nx3 particles per MeshBlock; default 0 (off), 1, 1), user_hist (default false).
 
 // C headers
 
@@ -74,6 +81,8 @@ std::vector<Real> InitialDustVelocities(ParameterInput *pin, int nspec) {
 void ProblemGenerator::DustDamping(ParameterInput *pin, const bool restart) {
   pgen_final_func = DustDampingErrors;
   user_hist_func = DustDampingHistory;   // used only when <problem>/user_hist = true
+  // (also at a restart: the reference solution uses one stopping time per species)
+  if (pin->DoesBlockExist("dust")) dust::RequireDiscreteSpecies(pin, "dust_damping");
   if (restart) return;
 
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
@@ -117,8 +126,8 @@ void ProblemGenerator::DustDamping(ParameterInput *pin, const bool restart) {
   bool three_d = pmy_mesh_->three_d;
   int npart_permb = npart/nmb;
 
-  // Particle placement: "lattice" puts <particles>/ppc particles at every cell center,
-  // with ppc an integer multiple of nspecies so every cell holds an identical mixture
+  // Particle placement: "lattice" puts sum(ppc_N) particles at every cell center,
+  // so every cell holds an identical mixture
   // of all species. The deposited fields are then exactly uniform and the ODE reference
   // solution is exact for the discrete system. "random" tests momentum conservation
   // and the halo exchange with spatial fluctuations.
@@ -141,19 +150,18 @@ void ProblemGenerator::DustDamping(ParameterInput *pin, const bool restart) {
               << "nspecies=1, and ppc*ncells = lat_nx1*lat_nx2*lat_nx3" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  // the new species keys: ppc_N per cell (the sum is <particles>/ppc), the
-  // species of a cell's slot from the resolved table (interleaved for equal ppc_N, else blocks)
+  // ppc_N per cell, the species of a cell's slot from the resolved table (interleaved for
+  // equal ppc_N, else blocks)
   const dust::SpeciesTable &spt = dust::Species(pin);
-  if (spt.new_init && spt.abundance != "epsilon") {
+  if (spt.abundance != "epsilon") {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "the damping test needs epsilon_N (Z_N belongs to stratified set-ups)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  if (lattice && ((npart_permb != ppc_int*ncells) ||
-                  (spt.new_init ? (ppc_int != spt.ppc_total) : (ppc_int % nspec_ != 0)))) {
+  if (lattice && ((npart_permb != ppc_int*ncells) || (ppc_int != spt.ppc_total))) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-              << std::endl << "lattice placement requires <particles>/ppc to be an "
-              << "integer multiple of <dust>/nspecies (new keys: the sum of ppc_N)" << std::endl;
+              << std::endl << "lattice placement requires sum(ppc_N) particles in every cell"
+              << std::endl;
     std::exit(EXIT_FAILURE);
   }
   int lnx1 = indcs.nx1, lnx2 = indcs.nx2, lnx3 = indcs.nx3;
@@ -206,32 +214,25 @@ void ProblemGenerator::DustDamping(ParameterInput *pin, const bool restart) {
 
   // In lattice mode reassign species within each cell so every cell holds an identical
   // mixture of all species; then set per-species initial velocities (<problem>/vd_s or
-  // the default staircase), and optionally per-species dust-to-gas ratios via
-  // <problem>/eps_1..N which override the equal-mass default of SetDefaultMasses
+  // the default staircase) and the masses of epsilon_N
   int nspec = pmbp->pdust->nspecies;
   std::vector<Real> vdh = InitialDustVelocities(pin, nspec);
-  bool has_eps = pin->DoesParameterExist("problem","eps_1");
-  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // new species keys: sum of ppc_N
+  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // the sum of ppc_N
   DualArray2D<Real> spdat("dustdamp_spdat",nspec,2);  // [s][0]=vd, [s][1]=mass factor
   for (int s=0; s<nspec; ++s) {
     spdat.h_view(s,0) = vdh[s];
-    Real eps_s = has_eps ? pin->GetReal("problem","eps_" + std::to_string(s+1)) : 0.0;
-    spdat.h_view(s,1) = eps_s*rho0*static_cast<Real>(nspec)/ppc;
-    // new keys: equal ppc_N keep the legacy expression (bitwise equal to <problem>/eps_N)
-    if (spt.new_init) {
-      eps_s = spt.value[s];
-      spdat.h_view(s,1) = spt.equal_ppc ? eps_s*rho0*static_cast<Real>(nspec)/ppc :
-          ((spt.ppc[s] > 0) ? eps_s*rho0/static_cast<Real>(spt.ppc[s]) : 0.0);
-    }
+    const Real eps_s = spt.value[s];
+    // equal ppc_N: written as eps_s rho0 nspec/ppc (bit for bit the masses of the former
+    // <problem>/eps_N inputs)
+    spdat.h_view(s,1) = spt.equal_ppc ? eps_s*rho0*static_cast<Real>(nspec)/ppc :
+        ((spt.ppc[s] > 0) ? eps_s*rho0/static_cast<Real>(spt.ppc[s]) : 0.0);
   }
-  if (spt.new_init) {has_eps = true;}
   spdat.template modify<HostMemSpace>();
   spdat.template sync<DevExeSpace>();
   auto &taus_ = pmbp->pdust->taus;
-  const bool nkeys = spt.new_init;
-  const int ptot = nkeys ? spt.ppc_total : 1;
+  const int ptot = spt.ppc_total;
   DualArray1D<int> slot("dustdamp_slot", ptot);
-  for (int k=0; k<ptot; ++k) {int sp = 0, kk = 0; if (nkeys) spt.SlotSpecies(k, sp, kk); slot.h_view(k) = sp;}
+  for (int k=0; k<ptot; ++k) {int sp = 0, kk = 0; spt.SlotSpecies(k, sp, kk); slot.h_view(k) = sp;}
   slot.template modify<HostMemSpace>();
   slot.template sync<DevExeSpace>();
   auto slotd = slot.d_view;
@@ -240,12 +241,12 @@ void ProblemGenerator::DustDamping(ParameterInput *pin, const bool restart) {
     if (m > (nmb-1)) {m = nmb-1;}
     if (lattice) {
       int q = p - m*npart_permb;
-      int s = nkeys ? slotd(q % ppc_int) : (q % ppc_int) % nspec;
+      int s = slotd(q % ppc_int);
       pi(PSP,p) = s;
       pr(IPTS,p) = taus_.d_view(s);
     }
     int s = pi(PSP,p);
-    if (has_eps) {
+    {
       Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
       if (three_d) {vol *= mbsize.d_view(m).dx3;}
       pr(IPM,p) = spdat.d_view(s,1)*vol;

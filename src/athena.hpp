@@ -8,7 +8,9 @@
 //! \file athena.hpp
 //  \brief contains Athena++ general purpose types, structures, enums, etc.
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <Kokkos_Core.hpp>
@@ -35,6 +37,8 @@ using Real = double;
 
 #endif // SINGLE_PRECISION_ENABLED
 
+class Coordinates;
+
 //----------------------------------------------------------------------------------------
 // general purpose macros (never modified)
 
@@ -51,6 +55,10 @@ using Real = double;
 #define ONE_3RD  0.3333333333333333
 #define TWO_3RDS 0.6666666666666667
 #define FOUR_3RDS 1.333333333333333
+// include self gravity? default=0 (false)
+#define SELF_GRAVITY_ENABLED 0
+
+
 
 // data types only used in physics modules (defined here to avoid recursive dependencies)
 
@@ -106,7 +114,7 @@ void SetTag(const IView &pi, const int p, const std::uint64_t t) {
 }
 
 // integer constants to specify spatial reconstruction methods
-enum ReconstructionMethod {dc, plm, ppm4, ppmx, wenoz};
+enum ReconstructionMethod {dc, plm, ppm4, ppmx, wenoz, teno};
 
 // constants that enumerate time evolution options
 enum TimeEvolution {tstatic, kinematic, dynamic};
@@ -130,10 +138,15 @@ struct MHDCons1D {
   Real d, mx, my, mz, e, bx, by, bz;
 };
 
+inline std::int64_t rotl(std::int64_t i, int s) {
+  return (i << s) | (i >> (64 - s));
+}
+
 //----------------------------------------------------------------------------------------
 // define default Kokkos execution and memory spaces
 
 using DevExeSpace = Kokkos::DefaultExecutionSpace;
+using HostExeSpace = Kokkos::DefaultHostExecutionSpace;
 using DevMemSpace = Kokkos::DefaultExecutionSpace::memory_space;
 using HostMemSpace = Kokkos::HostSpace;
 using ScratchMemSpace = DevExeSpace::scratch_memory_space;
@@ -265,14 +278,62 @@ struct DvceEdgeFld4D {
 // 1D-range, and thread teams for use with inner vector threads. Experiments in K-Athena
 // and Parthenon indicate that 1D-range policy is generally faster than multidimensional
 // MD-range policy, so the latter is not used.
+//
+// par_for(): the function passed in is called once per cell (m,n,k,j,i). How the cells
+// are assigned to threads depends on where the loop runs:
+//  - GPU: every cell is its own work item. The loop nest is flattened into one 1D range
+//    over all cells, and each thread computes m,n,k,j,i from its index in that range.
+//  - CPU: every row of cells in i is one work item. The 1D range covers only the rows
+//    (m,n,k,j), and a plain for loop over i runs inside it. Indices are computed once per
+//    row instead of once per cell, and the compiler can vectorize the loop over i.
+// The branch is chosen at compile time from the execution space, so each kernel contains
+// only one of the two. Cells may be updated in any order in both, so the function must
+// not depend on results from other cells in the same loop.
+//
+// par_for_outer() + par_for_inner(): one thread team per row, on both CPUs and GPUs. Use
+// these when a kernel needs scratch arrays that hold a whole row (e.g. reconstruction).
+// Kernels that only need values at one cell should use par_for(), which on GPUs avoids
+// the cost of launching a team for each row.
+
+// Selects the CPU or GPU branch in par_for(): true for execution spaces that can access
+// host memory (Serial, OpenMP, Threads), false for GPUs (Cuda, HIP, SYCL)
+template <typename ExeSpace>
+inline constexpr bool host_exe_space =
+    Kokkos::SpaceAccessibility<ExeSpace, Kokkos::HostSpace>::accessible;
+
+//------------------------------
+// Loop sizes.  The 1D ranges of par_for() use int indices: on GPUs the cell indices are
+// decoded from the range index in 32-bit arithmetic, which is faster.  A loop with more
+// than INT_MAX work items (e.g. a whole-pack loop over cells and variables) is launched
+// in pieces along its outermost index, the same kernel with the piece's offset each time.
+// ParForOuterStep() returns the number of outermost indices per piece (for nouter >= 1
+// outermost indices of ninner >= 1 work items each); it stops the run if one outermost
+// index alone has more than INT_MAX work items.  The team loops (par_for_outer) only
+// check their league size (ParForCheckCount).
+inline void ParForCheckCount(const std::string &name, const std::int64_t n) {
+  if (n > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    const std::string msg = "### FATAL ERROR: loop '" + name + "' has " +
+        std::to_string(n) + " work items (per launch or outer index), more than INT_MAX";
+    Kokkos::abort(msg.c_str());
+  }
+}
+inline int ParForOuterStep(const std::string &name, const int nouter,
+                           const std::int64_t ninner) {
+  ParForCheckCount(name, ninner);
+  if (ninner <= 0) return (nouter > 0) ? nouter : 1;
+  constexpr std::int64_t kmax = std::numeric_limits<int>::max();
+  return static_cast<int>(std::min<std::int64_t>(nouter, kmax/ninner));
+}
+
 //------------------------------
 // 1D loop using Kokkos 1D Range
-template <typename Function>
-inline void par_for(const std::string &name, DevExeSpace exec_space,
+// There are no rows to group here, so the same loop is used on CPUs and GPUs
+template <typename ExeSpace, typename Function>
+inline void par_for(const std::string &name, ExeSpace exec_space,
                     const int &il, const int &iu, const Function &function) {
   // compute total number of elements and call Kokkos::parallel_for()
   const int ni = iu - il + 1;
-  Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec_space, 0, ni),
+  Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, ni),
   KOKKOS_LAMBDA(const int &idx) {
     // compute i indices of thread and call function
     int i = (idx) + il;
@@ -282,109 +343,206 @@ inline void par_for(const std::string &name, DevExeSpace exec_space,
 
 //------------------------------
 // 2D loop using Kokkos 1D Range
-template <typename Function>
-inline void par_for(const std::string &name, DevExeSpace exec_space,
+template <typename ExeSpace, typename Function>
+inline void par_for(const std::string &name, ExeSpace exec_space,
                     const int &jl, const int &ju,
                     const int &il, const int &iu, const Function &function) {
-  // compute total number of elements and call Kokkos::parallel_for()
   const int nj = ju - jl + 1;
   const int ni = iu - il + 1;
-  const int nji  = nj * ni;
-  Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec_space, 0, nji),
-  KOKKOS_LAMBDA(const int &idx) {
-    // compute j,i indices of thread and call function
-    int j = (idx)/ni;
-    int i = (idx - j*ni) + il;
-    j += jl;
-    function(j, i);
-  });
+  if (nj <= 0 || ni <= 0) return;
+  if constexpr (host_exe_space<ExeSpace>) {
+    // CPU: one work item per row, with a vectorizable loop over i inside
+    Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nj),
+    KOKKOS_LAMBDA(const int &idx) {
+      // compute j index of row and loop over i
+      const int j = idx + jl;
+      for (int i = il; i <= iu; ++i) {
+        function(j, i);
+      }
+    });
+  } else {
+    // GPU: one work item per cell, launched in pieces of whole j rows if needed
+    const int sj = ParForOuterStep(name, nj, ni);
+    for (std::int64_t j0 = 0; j0 < nj; j0 += sj) {
+      const int jl0 = jl + static_cast<int>(j0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sj, nj - j0));
+      const int nji = np * ni;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nji),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute j,i indices of thread and call function
+        int j = (idx)/ni;
+        int i = (idx - j*ni) + il;
+        j += jl0;
+        function(j, i);
+      });
+    }
+  }
 }
 
 //------------------------------
 // 3D loop using Kokkos 1D Range
-template <typename Function>
-inline void par_for(const std::string &name, DevExeSpace exec_space,
+template <typename ExeSpace, typename Function>
+inline void par_for(const std::string &name, ExeSpace exec_space,
                     const int &kl, const int &ku, const int &jl, const int &ju,
                     const int &il, const int &iu, const Function &function) {
-  // compute total number of elements and call Kokkos::parallel_for()
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
   const int ni = iu - il + 1;
-  const int nkji = nk * nj * ni;
-  const int nji  = nj * ni;
-  Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec_space, 0, nkji),
-  KOKKOS_LAMBDA(const int &idx) {
-    // compute k,j,i indices of thread and call function
-    int k = (idx)/nji;
-    int j = (idx - k*nji)/ni;
-    int i = (idx - k*nji - j*ni) + il;
-    k += kl;
-    j += jl;
-    function(k, j, i);
-  });
+  if (nk <= 0 || nj <= 0 || ni <= 0) return;
+  if constexpr (host_exe_space<ExeSpace>) {
+    // CPU: one work item per row, with a vectorizable loop over i inside
+    const int sk = ParForOuterStep(name, nk, nj);
+    for (std::int64_t k0 = 0; k0 < nk; k0 += sk) {
+      const int kl0 = kl + static_cast<int>(k0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sk, nk - k0));
+      const int nkj = np * nj;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nkj),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute k,j indices of row and loop over i
+        const int k = idx/nj + kl0;
+        const int j = idx%nj + jl;
+        for (int i = il; i <= iu; ++i) {
+          function(k, j, i);
+        }
+      });
+    }
+  } else {
+    // GPU: one work item per cell, launched in pieces of whole k planes if needed
+    const int sk = ParForOuterStep(name, nk, static_cast<std::int64_t>(nj)*ni);
+    const int nji = nj * ni;
+    for (std::int64_t k0 = 0; k0 < nk; k0 += sk) {
+      const int kl0 = kl + static_cast<int>(k0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sk, nk - k0));
+      const int nkji = np * nji;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nkji),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute k,j,i indices of thread and call function
+        int k = (idx)/nji;
+        int j = (idx - k*nji)/ni;
+        int i = (idx - k*nji - j*ni) + il;
+        k += kl0;
+        j += jl;
+        function(k, j, i);
+      });
+    }
+  }
 }
 
 //------------------------------
 // 4D loop using Kokkos 1D Range
-template <typename Function>
-inline void par_for(const std::string &name, DevExeSpace exec_space,
+template <typename ExeSpace, typename Function>
+inline void par_for(const std::string &name, ExeSpace exec_space,
                     const int &nl, const int &nu, const int &kl, const int &ku,
                     const int &jl, const int &ju, const int &il, const int &iu,
                     const Function &function) {
-  // compute total number of elements and call Kokkos::parallel_for()
   const int nn = nu - nl + 1;
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
   const int ni = iu - il + 1;
-  const int nnkji = nn * nk * nj * ni;
-  const int nkji  = nk * nj * ni;
-  const int nji   = nj * ni;
-  Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec_space, 0, nnkji),
-  KOKKOS_LAMBDA(const int &idx) {
-    // compute n,k,j,i indices of thread and call function
-    int n = (idx)/nkji;
-    int k = (idx - n*nkji)/nji;
-    int j = (idx - n*nkji - k*nji)/ni;
-    int i = (idx - n*nkji - k*nji - j*ni) + il;
-    n += nl;
-    k += kl;
-    j += jl;
-    function(n, k, j, i);
-  });
+  if (nn <= 0 || nk <= 0 || nj <= 0 || ni <= 0) return;
+  if constexpr (host_exe_space<ExeSpace>) {
+    // CPU: one work item per row, with a vectorizable loop over i inside
+    const int sn = ParForOuterStep(name, nn, static_cast<std::int64_t>(nk)*nj);
+    for (std::int64_t n0 = 0; n0 < nn; n0 += sn) {
+      const int nl0 = nl + static_cast<int>(n0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sn, nn - n0));
+      const int nnkj = np * nk * nj;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nnkj),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute n,k,j indices of row and loop over i
+        const int n = idx/(nk*nj) + nl0;
+        const int k = (idx/nj)%nk + kl;
+        const int j = idx%nj + jl;
+        for (int i = il; i <= iu; ++i) {
+          function(n, k, j, i);
+        }
+      });
+    }
+  } else {
+    // GPU: one work item per cell, launched in pieces of whole n ranges if needed
+    const int sn = ParForOuterStep(name, nn, static_cast<std::int64_t>(nk)*nj*ni);
+    const int nkji  = nk * nj * ni;
+    const int nji   = nj * ni;
+    for (std::int64_t n0 = 0; n0 < nn; n0 += sn) {
+      const int nl0 = nl + static_cast<int>(n0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sn, nn - n0));
+      const int nnkji = np * nkji;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nnkji),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute n,k,j,i indices of thread and call function
+        int n = (idx)/nkji;
+        int k = (idx - n*nkji)/nji;
+        int j = (idx - n*nkji - k*nji)/ni;
+        int i = (idx - n*nkji - k*nji - j*ni) + il;
+        n += nl0;
+        k += kl;
+        j += jl;
+        function(n, k, j, i);
+      });
+    }
+  }
 }
 
 //------------------------------
 // 5D loop using Kokkos 1D Range
-template <typename Function>
-inline void par_for(const std::string &name, DevExeSpace exec_space,
+template <typename ExeSpace, typename Function>
+inline void par_for(const std::string &name, ExeSpace exec_space,
                     const int &ml, const int &mu,
                     const int &nl, const int &nu, const int &kl, const int &ku,
                     const int &jl, const int &ju, const int &il, const int &iu,
                     const Function &function) {
-  // compute total number of elements and call Kokkos::parallel_for()
   const int nm = mu - ml + 1;
   const int nn = nu - nl + 1;
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
   const int ni = iu - il + 1;
-  const int nmnkji = nm * nn * nk * nj * ni;
-  const int nnkji  = nn * nk * nj * ni;
-  const int nkji   = nk * nj * ni;
-  const int nji    = nj * ni;
-  Kokkos::parallel_for(name, Kokkos::RangePolicy<>(exec_space, 0, nmnkji),
-  KOKKOS_LAMBDA(const int &idx) {
-    // compute m,n,k,j,i indices of thread and call function
-    int m = (idx)/nnkji;
-    int n = (idx - m*nnkji)/nkji;
-    int k = (idx - m*nnkji - n*nkji)/nji;
-    int j = (idx - m*nnkji - n*nkji - k*nji)/ni;
-    int i = (idx - m*nnkji - n*nkji - k*nji - j*ni) + il;
-    m += ml;
-    n += nl;
-    k += kl;
-    j += jl;
-    function(m, n, k, j, i);
-  });
+  if (nm <= 0 || nn <= 0 || nk <= 0 || nj <= 0 || ni <= 0) return;
+  if constexpr (host_exe_space<ExeSpace>) {
+    // CPU: one work item per row, with a vectorizable loop over i inside
+    const int sm = ParForOuterStep(name, nm, static_cast<std::int64_t>(nn)*nk*nj);
+    for (std::int64_t m0 = 0; m0 < nm; m0 += sm) {
+      const int ml0 = ml + static_cast<int>(m0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sm, nm - m0));
+      const int nmnkj = np * nn * nk * nj;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nmnkj),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute m,n,k,j indices of row and loop over i
+        const int m = idx/(nn*nk*nj) + ml0;
+        const int n = (idx/(nk*nj))%nn + nl;
+        const int k = (idx/nj)%nk + kl;
+        const int j = idx%nj + jl;
+        for (int i = il; i <= iu; ++i) {
+          function(m, n, k, j, i);
+        }
+      });
+    }
+  } else {
+    // GPU: one work item per cell, launched in pieces of whole MeshBlocks if needed
+    // (e.g. 128 blocks of 256x128x128 cells and ghosts, times 4 variables: > INT_MAX)
+    const int sm = ParForOuterStep(name, nm, static_cast<std::int64_t>(nn)*nk*nj*ni);
+    const int nnkji  = nn * nk * nj * ni;
+    const int nkji   = nk * nj * ni;
+    const int nji    = nj * ni;
+    for (std::int64_t m0 = 0; m0 < nm; m0 += sm) {
+      const int ml0 = ml + static_cast<int>(m0);
+      const int np = static_cast<int>(std::min<std::int64_t>(sm, nm - m0));
+      const int nmnkji = np * nnkji;
+      Kokkos::parallel_for(name, Kokkos::RangePolicy<ExeSpace>(exec_space, 0, nmnkji),
+      KOKKOS_LAMBDA(const int &idx) {
+        // compute m,n,k,j,i indices of thread and call function
+        int m = (idx)/nnkji;
+        int n = (idx - m*nnkji)/nkji;
+        int k = (idx - m*nnkji - n*nkji)/nji;
+        int j = (idx - m*nnkji - n*nkji - k*nji)/ni;
+        int i = (idx - m*nnkji - n*nkji - k*nji - j*ni) + il;
+        m += ml0;
+        n += nl;
+        k += kl;
+        j += jl;
+        function(m, n, k, j, i);
+      });
+    }
+  }
 }
 
 //------------------------------------------
@@ -394,6 +552,7 @@ inline void par_for_outer(const std::string &name, DevExeSpace exec_space,
                           size_t scr_size, const int scr_level,
                           const int kl, const int ku, const Function &function) {
   const int nk = ku - kl + 1;
+  if (nk <= 0) return;
   Kokkos::TeamPolicy<> policy(exec_space, nk, Kokkos::AUTO);
   Kokkos::parallel_for(name, policy.set_scratch_size(scr_level,Kokkos::PerTeam(scr_size)),
   KOKKOS_LAMBDA(TeamMember_t tmember) {
@@ -411,6 +570,8 @@ inline void par_for_outer(const std::string &name, DevExeSpace exec_space,
                           const Function &function) {
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
+  if (nk <= 0 || nj <= 0) return;
+  ParForCheckCount(name, static_cast<std::int64_t>(nk)*nj);
   const int nkj = nk*nj;
   Kokkos::TeamPolicy<> policy(exec_space, nkj, Kokkos::AUTO);
   Kokkos::parallel_for(name, policy.set_scratch_size(scr_level,Kokkos::PerTeam(scr_size)),
@@ -431,6 +592,8 @@ inline void par_for_outer(const std::string &name, DevExeSpace exec_space,
   const int nn = nu - nl + 1;
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
+  if (nn <= 0 || nk <= 0 || nj <= 0) return;
+  ParForCheckCount(name, static_cast<std::int64_t>(nn)*nk*nj);
   const int nkj  = nk*nj;
   const int nnkj = nn*nk*nj;
   Kokkos::TeamPolicy<> policy(exec_space, nnkj, Kokkos::AUTO);
@@ -457,6 +620,8 @@ inline void par_for_outer(const std::string &name, DevExeSpace exec_space,
   const int nn = nu - nl + 1;
   const int nk = ku - kl + 1;
   const int nj = ju - jl + 1;
+  if (nm <= 0 || nn <= 0 || nk <= 0 || nj <= 0) return;
+  ParForCheckCount(name, static_cast<std::int64_t>(nm)*nn*nk*nj);
   const int nkj   = nk*nj;
   const int nnkj  = nn*nk*nj;
   const int nmnkj = nm*nn*nk*nj;

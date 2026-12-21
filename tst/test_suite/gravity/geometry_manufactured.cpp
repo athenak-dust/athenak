@@ -198,7 +198,7 @@ void Phases(int nd, bool mixed, bool isolated, bool neumann, int n = 8, bool c1 
   PhaseFixture(Patches(n,nd,mixed),d,neumann);
 }
 void E3Multilevel(const Vec &length) {
-  // Same leaf boxes as review E3: all root blocks refined once, then the
+  // Leaf boxes of case E3: all root blocks refined once, then the
   // x1max band and the two middle z bands refined again (28+32 blocks).
   // Cell counts are reduced by four to keep this a small geometry-only check.
   std::vector<GravityPatch> patches;

@@ -81,8 +81,8 @@ int SgLeanBits(const bool adaptive) {
   return forced >= 0 ? forced : (2 | 4 | (adaptive ? 0 : 1 | 8));
 }
 // The hidden test keys of <gravity> (sg_test_keys.hpp), read only when given (not stored in
-// restart files).  The memory options, test_sg_report = template_check, test_project_fuse,
-// test_halo_alltoallv and test_device_mpi choose collectives: they come from the input, the
+// restart files).  The memory options, test_sg_report = template_check, test_project_fuse
+// and test_halo_alltoallv choose collectives: they come from the input, the
 // same on every rank.  Called first in the SelfGravity constructor, before any solver exists.
 void ReadSgTestKeys(ParameterInput *pin) {
   SgTestKeys &k = SgTest();
@@ -99,12 +99,11 @@ void ReadSgTestKeys(ParameterInput *pin) {
       if (w == "template_check") k.template_check = true;
       if (w == "mem") k.mem_stats = true;
       if (w == "level") k.level_stats = true;
+      // (solve and profile: SelfGravity::report_each_solve_ and profile_)
     }
   }
   if (pin->DoesParameterExist(b, "test_lean_bits"))
     k.lean = std::max(-1, pin->GetInteger(b, "test_lean_bits"));   // (< 0: automatic)
-  if (pin->DoesParameterExist(b, "test_device_mpi"))
-    k.device_mpi = pin->GetBoolean(b, "test_device_mpi");
   if (pin->DoesParameterExist(b, "test_spmv_rows"))
     k.spmv_rows = std::max(-1, pin->GetInteger(b, "test_spmv_rows"));   // (< 0: default)
   if (pin->DoesParameterExist(b, "test_project_fuse")) {
@@ -126,15 +125,22 @@ void ReadSgTestKeys(ParameterInput *pin) {
   // the keys come from the input or each rank's restart header; several choose collectives:
   // they must agree on every rank (this constructor is collective)
   if (global_variable::nranks > 1) {
-    constexpr int n = 10;
-    int v[2*n] = {k.template_check, k.mem_stats, k.level_stats, k.lean, k.device_mpi,
-                  k.spmv_rows, k.project_fuse, k.project_fuse_probe_test, k.halo_alltoallv,
-                  k.deposit_atomic};
+    // (also test_sg_report = profile, whose timers reduce over the ranks, and the setup and
+    // isolated-z method of test_sg_reference)
+    const dust::SgReport rep =
+        dust::SgReport::Parse(dust::TestKeyString(pin, b, "test_sg_report", "off"));
+    const dust::SgReference ref =
+        dust::SgReference::Parse(dust::TestKeyString(pin, b, "test_sg_reference", "off"));
+    constexpr int n = 14;
+    int v[2*n] = {k.template_check, k.mem_stats, k.level_stats, k.lean, k.spmv_rows,
+                  k.project_fuse, k.project_fuse_probe_test, k.halo_alltoallv, k.deposit_atomic,
+                  static_cast<int>(rep.w.count("profile")), ref.reference ? 1 : 0,
+                  ref.Method() == "direct" ? 1 : 0, ref.slab_x, ref.slab_y};
     for (int i = 0; i < n; ++i) v[n + i] = -v[i];
     MPI_Allreduce(MPI_IN_PLACE, v, 2*n, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     for (int i = 0; i < n; ++i) {
       if (v[i] != -v[n + i]) {
-        Fail("the hidden <gravity> test keys (test_sg_report, test_lean_bits, test_device_mpi, "
+        Fail("the hidden <gravity> test keys (test_sg_report, test_sg_reference, test_lean_bits, "
              "test_spmv_rows, test_project_fuse, test_halo_alltoallv, test_deposit_atomic) must "
              "be alike on every rank");
       }
@@ -384,14 +390,7 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
     };
     const std::string src = pin->GetOrAddString("gravity", "source", coupled_dust_ ? "dust" : "gas");
     parse("source", src, source_gas_, source_dust_);
-    // <gravity>/experimental_gas_source (removed): source = gas | both no longer
-    // needs it; a NOTE if still given
-    if (pin->DoesParameterExist("gravity", "experimental_gas_source")
-        && global_variable::my_rank == 0) {
-      std::cout << "# NOTE (self-gravity): <gravity>/experimental_gas_source is no longer needed "
-                   "and is ignored (source = gas or both works without it)" << std::endl;
-    }
-    // An ideal gas as a source: the energy of the kicks (energy_source = kick, flux or
+    // An ideal gas as a source: the energy of the kicks (test_energy_source = kick, flux or
     // diag) is tested only with the adiabatic Jeans mode, on one level in a box periodic in
     // every direction (hydro and gravity) with rk1/rk2/rk3; the production path is isothermal
     if (source_gas_ && pack->phydro->peos->eos_data.is_ideal && evolution == "dynamic") {
@@ -412,29 +411,17 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
       Fail("<gravity>/source or kick includes dust, but the run has no dust module");
     if (coupled_dust_ && (source_dust_ || kick_dust_) && !pack->pdust->GravityTransferSupported())
       Fail("dust gravity requires supported 3D refinable clouds, uniform TSC, or instant_switch TSC");
-    // retired-compat: <gravity>/dust_x3_assignment (only fold existed) retired:
-    // fold -> NOTE; another value stopped dust gravity as before, else had no effect
-    {
-      dust::RetiredKeys rk(pin, "gravity", "2026-11-25");   // retired-compat
-      const bool fold = rk.Has("dust_x3_assignment") &&   // retired-compat
-                        rk.Get("dust_x3_assignment") == "fold";   // retired-compat
-      if (rk.Has("dust_x3_assignment") && !fold && coupled_dust_ &&   // retired-compat
-          (source_dust_ || kick_dust_))   // retired-compat
-        Fail("dust gravity/dust_x3_assignment supports fold only (the key retired: "   // retired-compat
-             "the x3 assignment of the dust mass is fold; drop the key)");   // retired-compat
-      rk.Check("dust_x3_assignment", fold, false, "", "", "fold");   // retired-compat
-      rk.Finish();   // retired-compat
-    }
   }
   pin_ = pin;
   {
-    const std::string em = pin->GetOrAddString("gravity", "energy_source", "kick");
+    // hidden test_energy_source (ideal gas): kick (default), flux or diag
+    const std::string em = dust::TestKeyString(pin, "gravity", "test_energy_source", "kick");
     if (em == "kick") energy_mode = 0;
     else if (em == "diag") energy_mode = 1;
     else if (em == "flux") energy_mode = 2;
-    else Fail("<gravity>/energy_source must be kick, flux or diag");
+    else Fail("<gravity>/test_energy_source must be kick, flux or diag");
     if (energy_mode > 0) {
-      const std::string why = "<gravity>/energy_source = " + em + " ";
+      const std::string why = "<gravity>/test_energy_source = " + em + " ";
       if (!pack->phydro || !pack->phydro->peos->eos_data.is_ideal)
         Fail(why + "needs the gas energy equation (ideal gas)");
       if (!kick_gas_) Fail(why + "acts on the gas energy: <gravity>/kick must include gas");
@@ -456,8 +443,13 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
   gravity_cfl_ = pin->GetOrAddReal("gravity", "cfl", 0.25);
   max_iterations_ = pin->GetOrAddInteger("gravity", "max_iterations", 150);
   restart_ = pin->GetOrAddInteger("gravity", "gmres_restart", 24);
-  report_each_solve_ = pin->GetOrAddBoolean("gravity", "report_each_solve", false);
-  profile_ = pin->GetOrAddBoolean("gravity", "profile", false);
+  {
+    // hidden test_sg_report: solve (one line per solve) and profile (the setup and solve timers)
+    const dust::SgReport rep =
+        dust::SgReport::Parse(dust::TestKeyString(pin, "gravity", "test_sg_report", "off"));
+    report_each_solve_ = rep.w.count("solve") != 0;
+    profile_ = rep.w.count("profile") != 0;
+  }
   // Hidden test keys (read only when given) of the device assembly of a distributed rebuild:
   // test_gpu_assembly 0 off (default), 1 the device rows of every level during the host assembly
   // (split build, see GpuSplit), 2 also every level on the host, compared bitwise; with 1 or 2:
@@ -492,12 +484,13 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
               << std::endl;
   }
   SetupTimesOn() = profile_;
-  phase_threads_ = pin->GetOrAddInteger("gravity", "phase_threads", 0);
-  if (phase_threads_ < 0) Fail("gravity/phase_threads must be nonnegative");
-  // Host workers of a full hierarchy setup (0: every affinity CPU in device
-  // builds, one in CPU builds; the coefficients do not depend on it)
-  setup_threads_ = pin->GetOrAddInteger("gravity", "setup_threads", 0);
-  if (setup_threads_ < 0) Fail("gravity/setup_threads must be nonnegative");
+  // hidden test_phase_threads: host workers of a phase update (0: automatic)
+  phase_threads_ = dust::TestKeyInt(pin, "gravity", "test_phase_threads", 0);
+  if (phase_threads_ < 0) Fail("gravity/test_phase_threads must be nonnegative");
+  // Host workers of a full hierarchy setup (hidden test_setup_threads; 0: every affinity CPU in
+  // device builds, one in CPU builds; the coefficients do not depend on it)
+  setup_threads_ = dust::TestKeyInt(pin, "gravity", "test_setup_threads", 0);
+  if (setup_threads_ < 0) Fail("gravity/test_setup_threads must be nonnegative");
   // Shear-periodic boxes: the coarse levels of the multigrid preconditioner follow the shear
   // phase in steps of coarse_phase_quantum times the level's smallest y cell width (the phase
   // rounded to that grid; default 1: at most half a cell behind), the finest level exactly at
@@ -516,58 +509,57 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
   if (!mpi_main_thread) Fail("SelfGravity must be initialized on the MPI main thread");
   if (mpi_thread_level < MPI_THREAD_FUNNELED) {
     if (phase_threads_ > 1)
-      Fail("gravity/phase_threads>1 requires MPI_THREAD_FUNNELED or stronger support");
+      Fail("gravity/test_phase_threads>1 requires MPI_THREAD_FUNNELED or stronger support");
     phase_serial_only_ = true;
     if (phase_threads_ == 0 && global_variable::my_rank == 0)
       std::cout << "# SG_PHASE_THREADS auto_capped=1 mpi_thread_level=" << mpi_thread_level << '\n';
   }
 #endif
   {
-    // Overlap the next phase's host assembly with the matter step. Default on in
-    // device builds (the host is otherwise idle there), off in CPU builds (its cores run ranks).
+    // Overlap the next phase's host assembly with the matter step (hidden test_phase_prefetch).
+    // Default on in device builds (the host is otherwise idle there), off in CPU builds (its
+    // cores run ranks).
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_SYCL)
     const bool device_build = true;
 #else
     const bool device_build = false;
 #endif
-    prefetch_enabled_ = pin->GetOrAddBoolean("gravity", "phase_prefetch", device_build)
+    prefetch_enabled_ = dust::TestKeyBool(pin, "gravity", "test_phase_prefetch", device_build)
                         && !phase_serial_only_;
-    // the host assembly of the next hierarchy during the rest of a regrid (same defaults)
-    hierarchy_prefetch_enabled_ = pin->GetOrAddBoolean("gravity", "rebuild_prefetch",
-                                                       device_build) && !phase_serial_only_;
-    // KDK reuse of the closing field at the next opening solve (default on,
-    // the production value; false re-solves: the reused field differs from a re-solve by the
-    // deposit round-off of the exact representation changes); test_reuse_check adds the fresh deposit, the true residual of
-    // the reused potential and a full regather for comparison (diagnostic only)
-    kdk_reuse_ = pin->GetOrAddBoolean("gravity", "kdk_reuse", true);
-    // Initial guess of a solve at a new time: extrapolate (default, the
-    // production value: linear in time from the last two) or previous (the last accepted
-    // potential; the converged fields differ within the solver tolerance)
-    const std::string guess = pin->GetOrAddString("gravity", "guess", "extrapolate");
+    // the host assembly of the next hierarchy during the rest of a regrid (hidden
+    // test_rebuild_prefetch, same defaults)
+    hierarchy_prefetch_enabled_ = dust::TestKeyBool(pin, "gravity", "test_rebuild_prefetch",
+                                                    device_build) && !phase_serial_only_;
+    // KDK reuse of the closing field at the next opening solve (hidden test_kdk_reuse, default
+    // on; false re-solves: the reused field differs from a re-solve by the deposit round-off of
+    // the exact representation changes); test_reuse_check adds the fresh deposit, the true
+    // residual of the reused potential and a full regather for comparison (diagnostic only)
+    kdk_reuse_ = dust::TestKeyBool(pin, "gravity", "test_kdk_reuse", true);
+    // Initial guess of a solve at a new time (hidden test_guess): extrapolate (default: linear
+    // in time from the last two) or previous (the last accepted potential; the converged
+    // fields differ within the solver tolerance)
+    const std::string guess = dust::TestKeyString(pin, "gravity", "test_guess", "extrapolate");
     if (guess != "previous" && guess != "extrapolate")
-      Fail("<gravity>/guess must be previous or extrapolate");
+      Fail("<gravity>/test_guess must be previous or extrapolate");
     guess_extrapolate_ = guess == "extrapolate";
     reuse_check_ = dust::TestKeyBool(pin, "gravity", "test_reuse_check", false);
   }
-  setup_ = pin->GetOrAddString("gravity", "setup", "distributed");
-  if (setup_ != "reference" && setup_ != "distributed") {
-    Fail("gravity/setup must be reference or distributed");
-  }
+  // hidden test_sg_reference (dust_input.hpp SgReference): the host reference setup, the
+  // isolated-z method and the slab mode cutoffs; default the distributed setup with vacuum
+  const dust::SgReference sgref =
+      dust::SgReference::Parse(dust::TestKeyString(pin, "gravity", "test_sg_reference", "off"));
+  setup_ = sgref.reference ? "reference" : "distributed";
   if (setup_ == "distributed") {
     const int cells[3] = {pm->mb_indcs.nx1,pm->mb_indcs.nx2,pm->mb_indcs.nx3};
     for (int d = 0; d < (pm->three_d ? 3 : 2); ++d) {
       if (cells[d] <= 0 || (cells[d] & (cells[d]-1)) != 0) {
         Fail("distributed gravity requires power-of-two active MeshBlock dimensions; "
-             "use a supported block shape or explicitly select setup=reference");
+             "use a supported block shape or test_sg_reference = reference");
       }
     }
   }
   vertical_bc_ = pin->GetOrAddString("gravity", "vertical_bc", "periodic");
-  isolated_method_ = pin->GetOrAddString("gravity", "isolated_method",
-      setup_ == "reference" ? "direct" : "vacuum");
-  if (isolated_method_ != "direct" && isolated_method_ != "vacuum") {
-    Fail("gravity/isolated_method must be direct or vacuum");
-  }
+  isolated_method_ = sgref.Method();
   if (vertical_bc_ == "isolated" && isolated_method_ == "vacuum"
       && setup_ != "distributed") Fail("vacuum isolation requires distributed setup");
   if (!std::isfinite(four_pi_G) || four_pi_G <= 0 || !std::isfinite(tolerance_) ||
@@ -580,9 +572,8 @@ SelfGravity::SelfGravity(MeshBlockPack *pack, ParameterInput *pin) : pack_(pack)
   }
   if (vertical_bc_ == "isolated") {
     if (!pm->three_d) Fail("vertical isolated gravity requires 3D (x3 is vertical)");
-    slab_modes_x_ = pin->GetOrAddInteger("gravity", "slab_modes_x", 0);
-    slab_modes_y_ = pin->GetOrAddInteger("gravity", "slab_modes_y", 0);
-    if (slab_modes_x_ < 0 || slab_modes_y_ < 0) Fail("negative slab mode cutoff");
+    slab_modes_x_ = sgref.slab_x;
+    slab_modes_y_ = sgref.slab_y;
   }
   for (int d = 0; d < (pm->three_d ? 3 : 2); ++d) {
     if (d == 2 && vertical_bc_ == "isolated") continue;

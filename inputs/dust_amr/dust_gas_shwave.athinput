@@ -5,12 +5,12 @@
 # cells (periodic).  k_x0 = -2 pi/L = -1, k_y = 2 pi/L = 1; initially u_y = 1e-3 c_s cos(k.x), every other
 # amplitude zero.  64 x 64 (x 8) cells, one particle per cell on a lattice, as Yang & Johansen.
 #
-# The four cases (taus_1 = Omega t_s, eps_1 = rho_p0/rho_g0), as overrides of this file (Fig. 5):
+# The four cases (tau_s_1 = Omega t_s, epsilon_1 = rho_p0/rho_g0), as overrides of this file (Fig. 5):
 #   Fig. 5  (1, 1)        no override
-#   Fig. 6  (1e-3, 1)     dust/taus_1=1e-3
-#   Fig. 7  (1e-3, 10)    dust/taus_1=1e-3 dust/dust_to_gas=10 problem/eps_1=10
+#   Fig. 6  (1e-3, 1)     dust/tau_s_1=1e-3
+#   Fig. 7  (1e-3, 10)    dust/tau_s_1=1e-3 dust/epsilon_1=10
 #   Fig. 8  = Fig. 7 with the initial transient resolved: add problem/ysw_dt0=2.3e-5 (the first time step)
-# e.g.  mpirun -np 4 athena -i dust_gas_shwave.athinput dust/taus_1=1e-3
+# e.g.  mpirun -np 4 athena -i dust_gas_shwave.athinput dust/tau_s_1=1e-3
 #
 # Drag coupling: coupling = imex with <time>/integrator = imex2+ runs all four cases; pc2 is stable for Figs. 5-6
 # but diverges for Figs. 7-8.  Particles: refinable clouds (amr_pic = refinable_cloud, P1 hats of the cell size on
@@ -74,12 +74,12 @@ omega0 = 1.0
 <particles>
 particle_type = dust
 pusher = imex_dust
-ppc = 1
 
 <dust>
 nspecies = 1
-taus_1 = 1.0                  # Omega t_s
-dust_to_gas = 1.0
+tau_s_1 = 1.0                  # Omega t_s
+epsilon_1 = 1.0     # rho_p0/rho_g0
+ppc_1 = 1           # particles per cell
 back_reaction = true
 deposit = tsc
 dt_cfl = 0.5
@@ -90,9 +90,8 @@ amr_pic = refinable_cloud
 pgen_name = dust_gas_shwave
 user_hist = true
 rho0 = 1.0
-eps_1 = 1.0                   # rho_p0/rho_g0
 cloud_root_random = true      # root parents (point particles on a uniform mesh)
-root_placement = lattice
+root_placement = lattice      # root parents on a lattice
 ysw_nx = -1                   # kx0 = -2pi/L
 ysw_ny = 1                    # ky = 2pi/L
 ysw_rhog = 0.0                # initial real amplitudes of cos(k.x)

@@ -58,6 +58,15 @@ class IOWrapper {
   int Seek(IOWrapperSizeT offset, bool single_file_per_rank = false);
   IOWrapperSizeT GetPosition(bool single_file_per_rank = false);
   IOWrapperSizeT GetSize(bool single_file_per_rank = false);
+  // true if cnt exceeds the largest count of one MPI-IO call on any rank of the
+  // communicator: collective, so that all ranks choose the same number of collective
+  // writes (false for fwrite: no MPI, or single_file_per_rank)
+  bool CountAboveLimit(IOWrapperSizeT cnt, bool single_file_per_rank = false);
+  // nblk blocks of blksize bytes per rank (nmin, nmax: fewest and most blocks on any
+  // rank); collective, every rank calls it.  Returns false if a write failed.
+  bool Write_blocks_at_all(const char *buf, IOWrapperSizeT blksize, int nblk, int nmin,
+                           int nmax, IOWrapperSizeT offset,
+                           bool single_file_per_rank = false);
 
  private:
   IOWrapperFile fh_;

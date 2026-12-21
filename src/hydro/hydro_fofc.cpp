@@ -91,6 +91,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto &use_excise = pmy_pack->pcoord->coord_data.bh_excise;
   auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
   auto &w0_ = w0;
+  // passive scalars: their fluxes follow the replaced mass flux (first-order upwind),
+  // so that a uniform concentration stays uniform
+  const int nhyd_ = nhydro;
+  const int nvars_ = nhydro + nscalars;
 
   // Index bounds
   int il = is-1, iu = ie+1, jl = js, ju = je, kl = ks, ku = ke;
@@ -98,7 +102,11 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   if (three_d) { kl = ks-1, ku = ke+1; }
 
   // Now replace fluxes with first-order LLF fluxes for any cell where floors needed (if
-  // using FOFC) and/or for any cell about the excision (if GR+excising)
+  // using FOFC) and/or for any cell about the excision (if GR+excising).  Two passes, so
+  // that no face is written by two threads of one kernel (neighbouring flagged cells
+  // share faces): pass 0 writes the faces at i, j, k of each flagged cell, pass 1 those
+  // at i+1, j+1, k+1 (the kernel below is the body of this loop over the passes)
+  for (int pass = 0; pass < 2; ++pass) {
   par_for("FOFC-flx", DevExeSpace(), 0, nmb-1, kl, ku, jl, ju, il, iu,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
     // Check for FOFC flag
@@ -152,11 +160,16 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       }
 
       // store 1st-order fluxes
-      flx1(m,IDN,k,j,i) = flux.d;
-      flx1(m,IM1,k,j,i) = flux.mx;
-      flx1(m,IM2,k,j,i) = flux.my;
-      flx1(m,IM3,k,j,i) = flux.mz;
-      if (eos.is_ideal) {flx1(m,IEN,k,j,i) = flux.e;}
+      if (pass == 0) {
+        flx1(m,IDN,k,j,i) = flux.d;
+        flx1(m,IM1,k,j,i) = flux.mx;
+        flx1(m,IM2,k,j,i) = flux.my;
+        flx1(m,IM3,k,j,i) = flux.mz;
+        if (eos.is_ideal) {flx1(m,IEN,k,j,i) = flux.e;}
+        for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx1(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i-1) : w0_(m,n,k,j,i));
+        }
+      }
 
       // replace x1-flux at i+1
       // load right state (left state just wi from above)
@@ -188,11 +201,17 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       }
 
       // store 1st-order fluxes
-      flx1(m,IDN,k,j,i+1) = flux.d;
-      flx1(m,IM1,k,j,i+1) = flux.mx;
-      flx1(m,IM2,k,j,i+1) = flux.my;
-      flx1(m,IM3,k,j,i+1) = flux.mz;
-      if (eos.is_ideal) {flx1(m,IEN,k,j,i+1) = flux.e;}
+      if (pass == 1) {
+        flx1(m,IDN,k,j,i+1) = flux.d;
+        flx1(m,IM1,k,j,i+1) = flux.mx;
+        flx1(m,IM2,k,j,i+1) = flux.my;
+        flx1(m,IM3,k,j,i+1) = flux.mz;
+        if (eos.is_ideal) {flx1(m,IEN,k,j,i+1) = flux.e;}
+        for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx1(m,n,k,j,i+1) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                      : w0_(m,n,k,j,i+1));
+        }
+      }
 
       if (multi_d) {
         // replace x2-flux at j
@@ -233,11 +252,17 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         }
 
         // store 1st-order fluxes, permutting indices
-        flx2(m,IDN,k,j,i) = flux.d;
-        flx2(m,IM2,k,j,i) = flux.mx;
-        flx2(m,IM3,k,j,i) = flux.my;
-        flx2(m,IM1,k,j,i) = flux.mz;
-        if (eos.is_ideal) {flx2(m,IEN,k,j,i) = flux.e;}
+        if (pass == 0) {
+          flx2(m,IDN,k,j,i) = flux.d;
+          flx2(m,IM2,k,j,i) = flux.mx;
+          flx2(m,IM3,k,j,i) = flux.my;
+          flx2(m,IM1,k,j,i) = flux.mz;
+          if (eos.is_ideal) {flx2(m,IEN,k,j,i) = flux.e;}
+          for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+            flx2(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j-1,i)
+                                                      : w0_(m,n,k,j,i));
+          }
+        }
 
         // replace x2-flux at j+1
         // load left state, permutting components of vectors (just wj from above)
@@ -270,11 +295,17 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         }
 
         // store 1st-order fluxes, permutting indices
-        flx2(m,IDN,k,j+1,i) = flux.d;
-        flx2(m,IM2,k,j+1,i) = flux.mx;
-        flx2(m,IM3,k,j+1,i) = flux.my;
-        flx2(m,IM1,k,j+1,i) = flux.mz;
-        if (eos.is_ideal) {flx2(m,IEN,k,j+1,i) = flux.e;}
+        if (pass == 1) {
+          flx2(m,IDN,k,j+1,i) = flux.d;
+          flx2(m,IM2,k,j+1,i) = flux.mx;
+          flx2(m,IM3,k,j+1,i) = flux.my;
+          flx2(m,IM1,k,j+1,i) = flux.mz;
+          if (eos.is_ideal) {flx2(m,IEN,k,j+1,i) = flux.e;}
+          for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+            flx2(m,n,k,j+1,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                        : w0_(m,n,k,j+1,i));
+          }
+        }
       }
 
       if (three_d) {
@@ -316,11 +347,17 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         }
 
         // store 1st-order fluxes, permutting indices
-        flx3(m,IDN,k,j,i) = flux.d;
-        flx3(m,IM3,k,j,i) = flux.mx;
-        flx3(m,IM1,k,j,i) = flux.my;
-        flx3(m,IM2,k,j,i) = flux.mz;
-        if (eos.is_ideal) {flx3(m,IEN,k,j,i) = flux.e;}
+        if (pass == 0) {
+          flx3(m,IDN,k,j,i) = flux.d;
+          flx3(m,IM3,k,j,i) = flux.mx;
+          flx3(m,IM1,k,j,i) = flux.my;
+          flx3(m,IM2,k,j,i) = flux.mz;
+          if (eos.is_ideal) {flx3(m,IEN,k,j,i) = flux.e;}
+          for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+            flx3(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k-1,j,i)
+                                                      : w0_(m,n,k,j,i));
+          }
+        }
 
         // replace x3-flux at k+1
         // load left state, permutting components of vectors (just wk from above)
@@ -353,17 +390,24 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         }
 
         // store 1st-order fluxes, permutting indices
-        flx3(m,IDN,k+1,j,i) = flux.d;
-        flx3(m,IM3,k+1,j,i) = flux.mx;
-        flx3(m,IM1,k+1,j,i) = flux.my;
-        flx3(m,IM2,k+1,j,i) = flux.mz;
-        if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
+        if (pass == 1) {
+          flx3(m,IDN,k+1,j,i) = flux.d;
+          flx3(m,IM3,k+1,j,i) = flux.mx;
+          flx3(m,IM1,k+1,j,i) = flux.my;
+          flx3(m,IM2,k+1,j,i) = flux.mz;
+          if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
+          for (int n = nhyd_; n < nvars_; ++n) {  // passive scalars, upwind
+            flx3(m,n,k+1,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                        : w0_(m,n,k+1,j,i));
+          }
+        }
       }
 
-      // reset FOFC flag (do not reset excision flag)
-      if (use_fofc_ && fofc_flag) { fofc_(m,k,j,i) = false; }
+      // reset FOFC flag after the second pass (do not reset excision flag)
+      if (pass == 1 && use_fofc_ && fofc_flag) { fofc_(m,k,j,i) = false; }
     }
   });
+  }  // pass
 
   return;
 }

@@ -72,7 +72,7 @@ void CoarsenedBinaryOutput::LoadOutputData(Mesh *pm) {
   auto &size  = pm->pmb_pack->pmb->mb_size;
   for (int m=0; m<(pm->pmb_pack->nmb_thispack); ++m) {
     // skip if MeshBlock ID is specified and not equal to this ID
-    if (out_params.gid >= 0 && m != out_params.gid) { continue; }
+    if (out_params.gid >= 0 && (m + pm->pmb_pack->gids) != out_params.gid) { continue; }
 
     int ois,oie,ojs,oje,oks,oke;
 
@@ -389,10 +389,13 @@ void CoarsenedBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     nout_vars *= 4;
   }
   int nout_mbs = outmbs.size();
-  int nout1 = ((outmbs[0].oie - outmbs[0].ois + 1)/out_params.coarsen_factor);
-  int nout2 = ((outmbs[0].oje - outmbs[0].ojs + 1)/out_params.coarsen_factor);
-  int nout3 = ((outmbs[0].oke - outmbs[0].oks + 1)/out_params.coarsen_factor);
-  int cells = nout1*nout2*nout3;
+  int nout1 = 0, nout2 = 0, nout3 = 0;   // a rank may have no output MeshBlock (slices)
+  if (nout_mbs > 0) {
+    nout1 = ((outmbs[0].oie - outmbs[0].ois + 1)/out_params.coarsen_factor);
+    nout2 = ((outmbs[0].oje - outmbs[0].ojs + 1)/out_params.coarsen_factor);
+    nout3 = ((outmbs[0].oke - outmbs[0].oks + 1)/out_params.coarsen_factor);
+  }
+  std::size_t cells = static_cast<std::size_t>(nout1)*nout2*nout3;   // (64-bit sizes)
 
 
   // ois, oie, ojs, oje, oks, oke + il1, il2, il3, level +
@@ -400,8 +403,11 @@ void CoarsenedBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   std::size_t data_size = 10*sizeof(int32_t) + 6*sizeof(Real)
                         + (cells*nout_vars)*sizeof(float);
 
-  int ns_mbs = pm->gids_eachrank[global_variable::my_rank];
-  int nb_mbs = pm->nmb_eachrank[global_variable::my_rank];
+  // the file holds the output MeshBlocks only (all MeshBlocks unless the output is a
+  // slice), in rank order: those of this rank and of the ranks before it
+  int nb_mbs = nout_mbs;
+  int ns_mbs = std::accumulate(noutmbs.begin(), noutmbs.begin()+global_variable::my_rank,
+                               0);
 
   // allocate 1D vector of floats used to convert and output data
   char *data = new char[nb_mbs*data_size];
@@ -482,7 +488,7 @@ void CoarsenedBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     // output variables
     float tmp_data;
     for (int n=0; n<nout_vars; n++) {
-      int cnt=0;
+      std::size_t cnt=0;
       for (int k=oks; k<=oke; k++) {
         for (int j=ojs; j<=oje; j++) {
           for (int i=ois; i<=oie; i++) {
@@ -497,62 +503,19 @@ void CoarsenedBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     }
   }
 
-  // now write Coarsenedbinary data
-  // check if elements larger than 2^31
-  if (data_size*nb_mbs<=2147483648) {
-    // now write Coarsenedbinary data in parallel
-    std::size_t myoffset=header_offset;
-    if (!single_file_per_rank) {
-      myoffset += data_size*ns_mbs;
-    }
-    cbinfile.Write_any_type_at_all(data,(data_size*nb_mbs),myoffset,"byte",
-                                    single_file_per_rank);
-  } else {
-    // check if elements larger than 2^31
-    if (data_size*nb_mbs<=2147483648) {
-      // now write binary data in parallel
-      std::size_t myoffset=header_offset;
-      if (!single_file_per_rank) {
-        myoffset += data_size*ns_mbs;
-      }
-      cbinfile.Write_any_type_at_all(data,(data_size*nb_mbs),myoffset,"byte",
-                                      single_file_per_rank);
-    } else {
-      // write data over each MeshBlock sequentially and in parallel
-      // calculate max/min number of MeshBlocks across all ranks
-      noutmbs_max = pm->nmb_eachrank[0];
-      noutmbs_min = pm->nmb_eachrank[0];
-      for (int i=0; i<(global_variable::nranks); ++i) {
-        noutmbs_max = std::max(noutmbs_max,pm->nmb_eachrank[i]);
-        noutmbs_min = std::min(noutmbs_min,pm->nmb_eachrank[i]);
-      }
-      for (int m=0;  m<noutmbs_max; ++m) {
-        char *pdata=&(data[m*data_size]);
-        std::size_t myoffset=header_offset + data_size*m;
-        if (!single_file_per_rank) {
-          myoffset += data_size*ns_mbs;
-        }
-        // every rank has a MB to write, so write collectively
-        if (m < noutmbs_min) {
-          if (cbinfile.Write_any_type_at_all(pdata,(data_size),myoffset,"byte",
-                                              single_file_per_rank) != data_size) {
-            std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                << std::endl << "binary data not written correctly to binary file, "
-                << "binary file is broken." << std::endl;
-            exit(EXIT_FAILURE);
-          }
-        // some ranks are finished writing, so use non-collective write
-        } else if (m < pm->nmb_thisrank) {
-          if (cbinfile.Write_any_type_at(pdata,(data_size),myoffset,"byte",
-                                          single_file_per_rank) != data_size) {
-            std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                 << std::endl << "binary data not written correctly to binary file, "
-                 << "binary file is broken." << std::endl;
-            exit(EXIT_FAILURE);
-          }
-        }
-      }
-    }
+  // now write Coarsenedbinary data: one write per rank, or one per MeshBlock if the
+  // data of a rank does not fit one MPI-IO call (decided over all ranks, so that they
+  // issue the same collective calls)
+  std::size_t myoffset = header_offset;
+  if (!single_file_per_rank) {
+    myoffset += data_size*ns_mbs;
+  }
+  if (!cbinfile.Write_blocks_at_all(data, data_size, nb_mbs, noutmbs_min, noutmbs_max,
+                                    myoffset, single_file_per_rank)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+        << std::endl << "binary data not written correctly to binary file, "
+        << "binary file is broken." << std::endl;
+    exit(EXIT_FAILURE);
   }
 
   // close the output file and clean up ptrs to data

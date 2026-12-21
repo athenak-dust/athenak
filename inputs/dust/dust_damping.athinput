@@ -56,17 +56,20 @@ rsolver     = hlle        # Riemann-solver to be used
 <particles>
 particle_type = dust      # dust particles
 pusher        = imex_dust # pushed by the DustGasDrag module inside the IMEX stages
-ppc           = 3.0       # one particle of each species per cell (lattice: a multiple of nspecies)
 
 <dust>
 nspecies      = 3         # number of dust species
-taus_1        = 0.01      # stopping time of species 1
-taus_2        = 0.1       # stopping time of species 2
-taus_3        = 1.0       # stopping time of species 3
-dust_to_gas   = 1.0       # total dust-to-gas mass ratio
+tau_s_1       = 0.01      # stopping time of species 1
+tau_s_2       = 0.1       # stopping time of species 2
+tau_s_3       = 1.0       # stopping time of species 3
+epsilon_1     = 0.3333333333333333  # dust-to-gas ratio of species N
+epsilon_2     = 0.3333333333333333
+epsilon_3     = 0.3333333333333333
+ppc_1         = 1         # particles per cell of each species (3 species: 3 per cell)
+ppc_2         = 1
+ppc_3         = 1
 back_reaction = true      # dust drags gas (PMBR)
 deposit       = tsc       # particle-mesh deposit scheme
-gamma_switch  = false     # fixed gamma = 1+1/sqrt(2)
 stopping_time_mode = species_fixed # species_fixed, particle_static, or dynamic
 dt_cfl        = 0.5       # particle transport CFL number
 

@@ -78,16 +78,15 @@ omega0    = 1.0
 <particles>
 particle_type = dust
 pusher        = imex_dust
-ppc           = 9.0       # 3 x 3 quiet-start sub-lattice per cell
 
 <dust>
 coupling      = imex
 nspecies      = 1
-taus_1        = 0.1
-dust_to_gas   = 3.0
+tau_s_1       = 0.1
+epsilon_1     = 3.0       # dust-to-gas ratio
+ppc_1         = 9         # 3 x 3 quiet-start sub-lattice per cell
 back_reaction = true
 deposit       = tsc
-gamma_switch  = false
 dt_cfl        = 0.5
 drag_solver   = dc1
 compensated_push = true      # compensated (Kahan) particle position update
@@ -95,14 +94,11 @@ compensated_push = true      # compensated (Kahan) particle position update
 <problem>
 pgen_name  = streaming_linear
 user_hist  = true
-cold_start = yj07
-lattice    = square
-lattice_g  = 0
+cold_start = yj07                 # Youdin & Johansen (2007) cold start of the particle lattice
 rho0       = 1.0
-etavk      = 0.05
-eps        = 3.0
-kx         = 600.0
-kz         = 600.0
+etavk      = 0.05                 # eta*v_K (radial forcing a_x = 2*omega0*etavk)
+kx         = 600.0                # radial wavenumber of the mode
+kz         = 600.0                # vertical wavenumber of the mode
 omega_re   = 0.3480127322680871   # reference only (unused at t = 0)
 # eigenvector, drho_p/rho_p = 1e-6, in code units
 drhog_re   = 2.239030383144316e-11

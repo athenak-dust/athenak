@@ -37,10 +37,37 @@
 //! NSH, rms drho_p/rho_p0 of the deposit, and the mass-weighted dust velocity dispersion.
 //! The multi-species version of this test (Zhu & Yang 2021) is streaming_linear_multi.
 //!
+//! The dust: one species, <dust>/tau_s_1 (or stokes_1), the dust-to-gas ratio epsilon_1 and
+//! ppc_1 particles per (root) cell, a perfect square (the Npar x Npar quiet-start lattice).
+//!
 //! With <problem>/user_hist = true, the history records the complex Fourier projection
 //! of the particle mass distribution and of the gas density/radial-velocity fields onto
 //! the (kx, kz) mode, from which the growth rate is measured by linear regression.
 //! In the 2D r-z geometry: radial = x1, vertical = x2 (IM2/IPVY), azimuthal = IM3/IPVZ.
+//!
+//! Other <problem> keys:
+//!   etavk, kx, kz         required: eta v_K (radial forcing 2 Omega etavk) and the wavenumbers
+//!   rho0                  gas density (default 1)
+//!   omega_re              real part wR of the mode frequency (required unless cold_start = noise)
+//!   drhog_re, drhog_im, dugx_re, dugx_im, dugp_re, dugp_im, dugz_re, dugz_im, drhop_re,
+//!   dvpx_re, dvpx_im, dvpp_re, dvpp_im, dvpz_re, dvpz_im   the eigenmode amplitudes f~ of
+//!                         rho_g, u_x, u_phi, u_z, rho_p (real), v_x, v_phi, v_z (required
+//!                         unless cold_start = noise)
+//!   lattice_shift, lattice_shift_z   shift of the quiet-start lattice along x and z, in
+//!                         (root) cells (default 0)
+//!   seed_after_split      refinable clouds: split the unperturbed root lattice first, then
+//!                         seed every particle at its own site (diagnostic, default false)
+//!   prescribed_gas        the gas is the analytic eigenmode at all times, with growth_rate
+//!                         (s) and omega_re (diagnostic; back_reaction = false, pc2; default
+//!                         false)
+//!   kx0_filter            with user_srcs = true: remove the z-dependent kx = 0 part of the
+//!                         gas radial momentum every stage (diagnostic, default false);
+//!                         kx0_filter_phi also the azimuthal momentum (default false),
+//!                         kx0_filter_tstart the time it starts (default 0)
+//!   double_precision_snapshots   f64 snapshots of cells and particles at the history cadence
+//!                         (one rank, user_hist = true; default false), every snapshot_every-th
+//!                         history call (default 1)
+//! The restart counters rst_snapshot_number and rst_snapshot_calls are written by the code.
 
 // C headers
 
@@ -253,8 +280,23 @@ Real TSCNoiseFactor(const int n) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn StreamingEps
+//! \brief the dust-to-gas ratio of the single species, <dust>/epsilon_1
+
+Real StreamingEps(ParameterInput *pin) {
+  dust::RequireDiscreteSpecies(pin, "streaming_linear");
+  const dust::SpeciesTable &spt = dust::Species(pin);
+  if (spt.nspecies != 1 || spt.abundance != "epsilon") {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "streaming_linear: one dust species with <dust>/epsilon_1" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  return static_cast<Real>(spt.value[0]);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn CacheNSH
-//! \brief NSH background (with the optional radial boost) for the history's peak-amplitude
+//! \brief NSH background for the history's peak-amplitude
 //! columns; called at start AND on restart, where the generator returns before its own solve.
 
 void CacheNSH(ParameterInput *pin, MeshBlockPack *pmbp) {
@@ -262,11 +304,9 @@ void CacheNSH(ParameterInput *pin, MeshBlockPack *pmbp) {
       !pin->DoesBlockExist("shearing_box")) return;
   Real omega0 = pin->GetReal("shearing_box","omega0");
   Real qshear = pin->GetReal("shearing_box","qshear");
-  Real eps = pin->GetReal("problem","eps");
+  Real eps = StreamingEps(pin);
   Real ax = 2.0*omega0*pin->GetReal("problem","etavk");
-  Real boost = pin->GetOrAddReal("problem", "boost_vx", 0.0);
   SolveNSH2(omega0, qshear, ax, eps, pmbp->pdust->taus.h_view(0), ugx_, ugp_, vnx_, vnp_);
-  ugx_ += boost;  vnx_ += boost;
   rhop0_ = eps*rho0_;
 }
 
@@ -277,8 +317,6 @@ void CacheNSH(ParameterInput *pin, MeshBlockPack *pmbp) {
 //! \brief Problem Generator for linear streaming-instability eigenmodes
 
 void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) {
-  // stop on <dust> abundance/sampling keys, which this generator does not implement
-  dust::RequireLegacySpeciesInit(pin, "streaming_linear");
   // in 3-D the mode lies in the x1-x3 plane (x2 the azimuth, the state uniform in x2);
   // StreamingLinearHistory also projects the 3-D point-particle lattice with x3 vertical
   user_hist_func = (pmy_mesh_->three_d && pmy_mesh_->pmb_pack->pdust != nullptr &&
@@ -377,8 +415,7 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
                    !pmbp->pdust->Clouds3D()) ||
                   pin->GetOrAddBoolean("problem", "prescribed_gas", false) ||
                   pin->GetOrAddBoolean("problem", "double_precision_snapshots", false) ||
-                  pin->GetOrAddBoolean("problem", "kx0_filter", false) ||
-                  pin->GetOrAddReal("problem", "boost_vx", 0.0) != 0.0))) {
+                  pin->GetOrAddBoolean("problem", "kx0_filter", false)))) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "Streaming test requires a single dust species; in 3-D the lattice or 3-D "
               << "refinable clouds, without the 2-D diagnostics" << std::endl;
@@ -390,7 +427,7 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   Real omega0 = pin->GetReal("shearing_box","omega0");
   Real qshear = pin->GetReal("shearing_box","qshear");
   Real etavk = pin->GetReal("problem","etavk");
-  Real eps  = pin->GetReal("problem","eps");
+  Real eps  = StreamingEps(pin);
   Real taus = pmbp->pdust->taus.h_view(0);
   // particle cold start (see the file header)
   std::string cold_start = pin->GetOrAddString("problem","cold_start","radial");
@@ -446,36 +483,6 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   Real ugx, ugp, vnx, vnp;
   SolveNSH2(omega0, qshear, ax, eps, taus, ugx, ugp, vnx, vnp);
 
-  // Optional radial Galilean boost W of the whole equilibrium (gas and dust).  In the
-  // axisymmetric shearing box a uniform radial velocity changes only the azimuthal
-  // Coriolis balance, by -(2-q) Omega W, which a constant azimuthal acceleration
-  // (2-q) Omega W on both species restores exactly; the perturbation equations are then
-  // those of the unboosted problem seen from a frame moving with -W, so the growth rate
-  // is unchanged and the frequency is Doppler shifted by kx W.  Used to hold the dust,
-  // or the eigenmode pattern, at rest relative to the mesh.
-  Real boost = pin->GetOrAddReal("problem", "boost_vx", 0.0);
-  if (boost != 0.0) {
-    Real aphi = (2.0 - qshear)*omega0*boost;
-    bool ok = pin->GetOrAddBoolean("hydro_srcterms", "const_accel2", false);
-    Real gval = ok ? pin->GetReal("hydro_srcterms", "const_accel2_val") : 0.0;
-    int gdir = ok ? pin->GetInteger("hydro_srcterms", "const_accel2_dir") : 0;
-    Real dval = pmbp->pdust->const_accel_phi;
-    if (!ok || gdir != 3 || fabs(gval - aphi) > 1.0e-12*fabs(aphi) ||
-        fabs(dval - aphi) > 1.0e-12*fabs(aphi)) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                << std::endl << "boost_vx = " << boost << " requires <hydro_srcterms> "
-                << "const_accel2 with const_accel2_dir = 3 and <dust>/test_const_accel_phi, both "
-                << "equal to (2-q)*omega0*boost_vx = " << aphi << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-    ugx += boost;
-    vnx += boost;
-    if (global_variable::my_rank == 0) {
-      std::cout << "# streaming_linear: radial boost W = " << boost << ", gas vx = " << ugx
-                << ", dust vx = " << vnx << ", azimuthal accel = " << aphi << std::endl;
-    }
-  }
-
   CacheNSH(pin, pmbp);
 
   // YJ07 App. C: cos(kx x) cos(kz z) = [cos(k+.x) + cos(k-.x)]/2, k+- = (kx, +-kz); each
@@ -496,10 +503,10 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   // x2), split to the leaves, the seed imprinted after the split with seed_after_split
   if (noise && (lina3d ||
                 pmbp->pdust->smr_transfer_mode == DustSMRTransfer::refinable_cloud ||
-                boost != 0.0 || pin->GetOrAddBoolean("problem", "prescribed_gas", false))) {
+                pin->GetOrAddBoolean("problem", "prescribed_gas", false))) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "<problem>/cold_start = noise: 2-D point-particle lattice only (no clouds, "
-              << "3-D, boost_vx or prescribed_gas)" << std::endl;
+              << "3-D or prescribed_gas)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
   if (pmy_mesh_->three_d && pmbp->pdust->Clouds3D()) {
@@ -514,11 +521,6 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
                   << "<problem>/" << key << " is not available in 3-D" << std::endl;
         std::exit(EXIT_FAILURE);
       }
-    }
-    if (boost != 0.0) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                << "boost_vx is not available in 3-D" << std::endl;
-      std::exit(EXIT_FAILURE);
     }
     auto &ind3 = pmy_mesh_->mb_indcs;
     const int is3 = ind3.is, ie3 = ind3.ie, js3 = ind3.js, je3 = ind3.je;
@@ -544,12 +546,12 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
     particles::Particles *ppar = pmbp->ppart;
     auto &pr = ppar->prtcl_rdata;
     auto &pi = ppar->prtcl_idata;
-    const Real ppc = pin->GetOrAddReal("particles", "ppc", 1.0);
+    const Real ppc = static_cast<Real>(dust::RootPpc(pin));   // ppc_1
     const int npar1d = static_cast<int>(std::lround(std::sqrt(ppc)));
     if (npar1d*npar1d != static_cast<int>(std::lround(ppc)) ||
         pmbp->pdust->smr_transfer_mode != DustSMRTransfer::refinable_cloud) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                << "3-D streaming test: refinable clouds and <particles>/ppc a perfect square "
+                << "3-D streaming test: refinable clouds and <dust>/ppc_1 a perfect square "
                 << "(the x1-x3 sub-lattice of each root cell)" << std::endl;
       std::exit(EXIT_FAILURE);
     }
@@ -718,13 +720,13 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   // (odd fields with sin(kz z)); products rho*u are formed from the cell averages (the
   // neglected sub-cell covariance is second order in the perturbation).  The dust is
   // advanced by the usual PC2 gather and kick against this field and does not act on
-  // the gas (back_reaction = false).  Requires coupling = pc2 and no boost.
+  // the gas (back_reaction = false).  Requires coupling = pc2.
   if (pin->GetOrAddBoolean("problem", "prescribed_gas", false)) {
     auto *pdust = pmbp->pdust;
-    if (pdust->back_reaction || pdust->coupling != DustCoupling::pc2 || boost != 0.0) {
+    if (pdust->back_reaction || pdust->coupling != DustCoupling::pc2) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                 << std::endl << "<problem>/prescribed_gas requires <dust>/back_reaction = "
-                << "false, <dust>/coupling = pc2 and boost_vx = 0" << std::endl;
+                << "false and <dust>/coupling = pc2" << std::endl;
       std::exit(EXIT_FAILURE);
     }
     Real srate = pin->GetReal("problem", "growth_rate");
@@ -776,13 +778,13 @@ void ProblemGenerator::StreamingLinear(ParameterInput *pin, const bool restart) 
   int npar1d = static_cast<int>(std::round(std::sqrt(static_cast<Real>(ppc_int))));
   if ((npart_permb != ppc_int*ncells) || (npar1d*npar1d != ppc_int)) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "Streaming test requires <particles>/ppc to be a perfect square "
+              << "Streaming test requires <dust>/ppc_1 to be a perfect square "
               << "(1, 4, 9, 16, ...) for the quiet-start subcell lattice" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  Real ppc = pin->GetOrAddReal("particles","ppc",1.0);
+  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // ppc_1
   // optional radial (and vertical) shift of the quiet-start lattice, in units of the
-  // (root) cell: keeps a lattice held at rest by the boost off the cell faces
+  // (root) cell: keeps the lattice off the cell faces
   Real lshift = pin->GetOrAddReal("problem", "lattice_shift", 0.0);
   Real lshiftz = pin->GetOrAddReal("problem", "lattice_shift_z", 0.0);
   Real rhop0 = eps*rho0;

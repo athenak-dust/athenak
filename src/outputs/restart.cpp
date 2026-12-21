@@ -634,10 +634,23 @@ void RestartOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     myoffset = offset_myrank;
   }
 
-  // Preserve legacy particle rank sections directly after the fluid arrays, then SG.
-  const IOWrapperSizeT extension_offset = step1size + step2size + step3size +
-      sizeof(IOWrapperSizeT) + data_size*pm->nmb_total;
-  gravity::WriteRestartExtensions(resfile, extension_offset, pm, single_file_per_rank);
+  // The tail after the fluid arrays holds either the cyclic zoom data (upstream) or our
+  // extensions (particle rank sections, then the self-gravity record): cyclic zoom
+  // refuses particles and gravity, so the two never meet in one file.
+  if (pm->pzoom != nullptr) {
+    //--- STEP 5.  Write cyclic zoom restart data if enabled
+    if (pm->pzoom->write_rst) {
+      // calculate offset of zoom data, i.e. after all previous data
+      IOWrapperSizeT offset_zoom = step1size + step2size + step3size
+                                   + sizeof(IOWrapperSizeT) + data_size*(pm->nmb_total);
+      pm->pzoom->WriteRestartFile(resfile, offset_zoom, single_file_per_rank);
+    }
+  } else {
+    // Preserve legacy particle rank sections directly after the fluid arrays, then SG.
+    const IOWrapperSizeT extension_offset = step1size + step2size + step3size +
+        sizeof(IOWrapperSizeT) + data_size*pm->nmb_total;
+    gravity::WriteRestartExtensions(resfile, extension_offset, pm, single_file_per_rank);
+  }
 
   // close file, clean up
   resfile.Close(single_file_per_rank);

@@ -14,19 +14,20 @@ Example inputs for everything below are in [`inputs/dust_amr/`](inputs/dust_amr)
 
 ### Species keys
 
-All in `<dust>` unless noted; species are numbered `N = 1 .. nspecies` (the particle's `species_id` is `N - 1`). Two independent groups of keys, each either new or legacy (mixing the new and legacy keys of the same quantity stops the run):
+All in `<dust>` unless noted; species are numbered `N = 1 .. nspecies` (the particle's `species_id` is `N - 1`):
 
-| Quantity | New keys | Legacy keys |
-| --- | --- | --- |
-| stopping time | `tau_s_N` (code time) or `stokes_N` (`Omega t_s`, Omega from `<shearing_box>/omega0` or `stokes_omega_ref`) | `taus_N` |
-| abundance | `epsilon_N` (rho_d/rho_g; the midplane ratio in a stratified box) or `Z_N` (column ratio Sigma_d/Sigma_g, stratified 3-D only) | `<problem>/eps_N`, `dust_to_gas` |
-| sampling | `ppc_N`: root particles (clouds) per root cell of species N | `<particles>/ppc` (all species) |
-| layer thickness | `<problem>/H_p_N`, `H_p`, or `H_p_min` + `H_p_max` (stratified) | `<problem>/dust_hp` |
+| Quantity | Keys |
+| --- | --- |
+| stopping time | `tau_s_N` (code time) or `stokes_N` (`Omega t_s`, Omega from `<shearing_box>/omega0` or `stokes_omega_ref`) |
+| abundance | `epsilon_N` (rho_d/rho_g; the midplane ratio in a stratified box) or `Z_N` (column ratio Sigma_d/Sigma_g, stratified 3-D only) |
+| sampling | `ppc_N`: root particles (clouds) per root cell of species N (an integer) |
+| layer thickness | `<problem>/H_p_N`, `H_p`, or `H_p_min` + `H_p_max` (stratified) |
 
 - `species_distribution = powerlaw`: `tau_s_min`/`tau_s_max` (or `stokes_min`/`stokes_max`) spaced logarithmically, the total `epsilon` or `Z` split as `t_s^mass_slope`, and `ppc_per_species`.
 - `column_normalization` (with `Z_N`): `redraw` (default; the whole column mass is placed inside the box, draws outside are redrawn), `full_profile` (the Gaussian is cut at the box), or `domain` (the dust mass in the box is `Z` times the gas mass in the box).
-- With `ppc_N` the key `<particles>/ppc` must not be given. The resolved species table is printed at start-up and stored in the restart files; a restart with a different table stops.
-- `dust_nsh`, `dust_si_unstrat`, `dust_si_strat`, `dust_damping_amr`, `dusty_wave_amr`, `dusty_wave` and `dust_damping` take the new keys (`Z_N` only `dust_si_strat`). `streaming_linear`, `streaming_linear_multi` (`taus_N`, `<problem>/eps_N`), `dust_freefall`, `dust_jeans` and `dust_snapshot_clump` take only the legacy abundance and sampling keys (the new stopping-time keys work everywhere except in `dust_jeans`).
+- The particle number of a dust run comes from `ppc_N` (`<particles>/ppc` is not read for dust). The resolved species table is printed at start-up and stored in the restart files; a restart with a different table stops.
+- Every dust problem generator takes these keys; `Z_N` only `dust_si_strat`, the others `epsilon_N`. `streaming_linear` has one species, `streaming_linear_multi` the same `ppc_N` for every species.
+- The earlier keys `taus_N`, `dust_to_gas`, `<problem>/eps_N`, `<problem>/dust_hp` and the dust use of `<particles>/ppc` are no longer read. Equal `ppc_N` give the particle layout of the former `<particles>/ppc = nspecies x ppc_N`; a restart file written with the earlier keys continues with an input that gives the same species in the keys above (only the number of species and the stopping times can be checked against such a file: give the same abundances, ppc and `compensated_push`).
 
 ### Continuous size distribution
 
@@ -80,13 +81,11 @@ kick = dust              # which components feel the field (default = source)
 four_pi_G = 0.05
 vertical_bc = isolated   # periodic, or isolated in x3 (3-D)
 rtol = 1e-10
-kdk_reuse = true         # reuse the closing field at the next opening solve when nothing changed
-guess = extrapolate      # first guess from the last two potentials
 ```
 
-- The dust mass is deposited with the same clouds/TSC as the drag; the acceleration is gathered at the particles and applied as a kick-drift-kick around the step.
+- The dust mass is deposited with the same clouds/TSC as the drag; the acceleration is gathered at the particles and applied as a kick-drift-kick around the step. The closing field of a step is reused at the next opening solve when mesh, phase and dust mass are unchanged, and the first guess of a solve is extrapolated from the last two potentials.
 - Works with refined meshes (static and adaptive), the shearing box (shear-periodic x1) and several MPI ranks. The settings above are the ones used for the stratified SI runs; the self-gravity can be switched on at a restart ([`si3d_strat_amr1280_selfgrav_restart.athinput`](inputs/dust_amr/si3d_strat_amr1280_selfgrav_restart.athinput)).
-- Gas as a source (`source = gas | both`) needs no extra key (`experimental_gas_source` is ignored with a note); an ideal gas as a source runs only in the tested set-up (one level, periodic in every direction, rk1/rk2/rk3).
+- Gas as a source (`source = gas | both`) needs no extra key; an ideal gas as a source runs only in the tested set-up (one level, periodic in every direction, rk1/rk2/rk3).
 - Validation inputs: [`dust_freefall_u128`](inputs/dust_amr/dust_freefall_u128.athinput), [`dust_freefall_amr`](inputs/dust_amr/dust_freefall_amr.athinput) (homologous collapse of a cold sphere; Lagrangian radii and energy in `freefall_history.jsonl`) and [`dust_jeans_u128`](inputs/dust_amr/dust_jeans_u128.athinput) (linear growth of a dusty Jeans mode).
 - Outputs `gravity_phi`, `gravity_g1..3` (or `gravity`) write the potential and acceleration.
 
@@ -142,7 +141,7 @@ Scheduled refinement (`amr_sched_n = K` and for `k = 1..K`: `amr_schedk_t0`, `_t
 
 | Input | Set-up |
 | --- | --- |
-| [`lina_smr_careful_merge`](inputs/dust_amr/lina_smr_careful_merge.athinput) | LinA linear SI mode on a nested static mesh (64^2 root, central square at 128^2), `careful_merge`, to t = 2 pi; growth-rate error about -0.40% (uniform 64^2: -0.24%, 128^2: -0.059%); with `<mesh_refinement>/prolong_amplitude_eps = 1e-3` (amplitude-aware gas prolongation) about -0.23% |
+| [`lina_smr_careful_merge`](inputs/dust_amr/lina_smr_careful_merge.athinput) | LinA linear SI mode on a nested static mesh (64^2 root, central square at 128^2), `careful_merge`, to t = 2 pi; growth-rate error about -0.40% (uniform 64^2: -0.24%, 128^2: -0.059%) |
 | [`ba2d_amr`](inputs/dust_amr/ba2d_amr.athinput) | 2-D BA streaming instability (tau_s = 1, eps = 0.2), root 128^2, 5 levels, density trigger 10 * 2^l / 3.3 * 2^(l-1), `default`, to t = 600 |
 | [`si3d_strat_amr1280`](inputs/dust_amr/si3d_strat_amr1280.athinput) | 3-D stratified SI, root 320/H, AMR to 1280/H, trigger 64 / 256 (code units), WENO-Z + HLLC, Li et al. (2018) vertical boundaries, to 25 orbits |
 | [`si3d_strat_amr1280_selfgrav_restart`](inputs/dust_amr/si3d_strat_amr1280_selfgrav_restart.athinput) | restart of the run above with dust self-gravity and a fourth level at rho_d >= 5120 |
@@ -160,7 +159,7 @@ Every dust problem has its own problem generator (`<problem>/pgen_name`). The pi
 | --- | --- | --- |
 | `dust_nsh` | multi-species NSH drift equilibrium in the 2-D r-z or 3-D shearing box, held to round-off (errors in `<basename>-errs.dat`); perturbations for mesh tests: `two_stream_v`, `blob_amp`, `gas_vx_amp`, `dust_ymode_amp` | `nsh2d_sched_amr` |
 | `dust_si_unstrat` | streaming instability in the unstratified shearing box (e.g. run BA): the NSH equilibrium with the dust at random positions | `ba2d_amr` |
-| `dust_si_strat` | streaming instability in the stratified 3-D shearing box: hydrostatic gas, Gaussian dust layers (`H_p_N` or `dust_hp`, `stratified_dust_sampling = gaussian` or `weight`, `dust_zcut`), the NSH drift of every height (`nsh_vertical`), the vertical boundaries of Li et al. (2018) (`vertical_bc = li2018`) | `si3d_strat_amr1280` |
+| `dust_si_strat` | streaming instability in the stratified 3-D shearing box: hydrostatic gas, Gaussian dust layers (`H_p_N`, `stratified_dust_sampling = gaussian` or `weight`, `dust_zcut`), the NSH drift of every height (`nsh_vertical`), the vertical boundaries of Li et al. (2018) (`vertical_bc = li2018`) | `si3d_strat_amr1280` |
 | `dust_damping_amr` | drag damping of uniform dust moving through gas at rest (`dust_test_v0`), no rotation | `damping3d_sched_amr` |
 | `dusty_wave_amr` | damped dusty sound wave (`amp`, `wave_n`), no rotation | `dustywave2d_sched_amr` |
 | `dust_freefall` | collapse of a cold dust sphere under its own gravity | `dust_freefall_u128`, `dust_freefall_amr` |
@@ -180,15 +179,12 @@ All in `<dust>` unless noted. The defaults are the validated production values; 
 | `cloud_merge_alpha` (P) | 0.05 (2-D), 0.2 (3-D) | G velocity tolerance: cells moved within one damping time |
 | `cloud_merge_budget` (P) | 0.3 | G pass budget beta on the change of the deposited density (-1: no budget) |
 | `cloud_merge_budget_kappa` (P) | 0 (1 in `careful_merge`) | structure-relative G budget |
-| `cloud_merge_schedule`, `cloud_merge_dt_omega` (P) | `time`, 0.25 | G every 0.25/Omega (shearing box) |
-| `cloud_merge_interval` (P) | 10 | G every N cycles (`cloud_merge_schedule = cycle`, no omega0) |
+| `cloud_merge_dt_omega` or `cloud_merge_interval` (P) | 0.25 with omega0, else 10 cycles | G every dt_omega/Omega (physical time) or every N cycles: the key given sets the mode; without either, physical time in the shearing box (`<shearing_box>/omega0`), cycles otherwise |
 | `cloud_merge_stencil` (P) | off (on in `careful_merge`) | stage X |
-| `cloud_merge_buffer` | 2 | G merge cells lie at least this many cells (of the target level) from any finer leaf |
 | `cloud_resample` (P) | on (off in `split_only`) | stage R |
 | `cloud_resample_eta` (P) | 1.5 | R mass cap: a cloud of level L ends at most at eta_L times the level's nominal cloud mass; eta_L = eta on every level unless `cloud_resample_eta_levels` is set |
 | `cloud_resample_eta_levels` | (none) | `auto`: eta_L = `min(eta 2^(L/2), max(4, eta))` in 3-D and `min(eta 2^(L/4), max(2, eta))` in 2-D (with eta = 2 in 3-D: 2, 2.83, 4, 4, ...), a cap that grows with the level up to 4 in 3-D and 2 in 2-D (unless eta is larger), below 2^d, at which a level-L cloud would carry the nominal mass of level L-1. A list of numbers gives eta_L per level as given (also above 4; <= 0: no cap on that level), e.g. `2 2.83 4 4` for levels 0-3; the last value holds for deeper levels |
-| `cloud_resample_schedule`, `cloud_resample_dt_omega` (P) | `time`, 0.25 | R every 0.25/Omega (shearing box); `cloud_resample_dt` in code time instead |
-| `cloud_resample_interval` (P) | 625 | R every N cycles (`cloud_resample_schedule = cycle`) |
+| `cloud_resample_dt_omega` or `cloud_resample_interval` (P) | 0.25 with omega0, else 625 cycles | R every dt_omega/Omega (`cloud_resample_dt` in code time instead) or every N cycles: the key given sets the mode; without either, physical time in the shearing box, cycles otherwise. At a restart the plan of the restart file stays unless `cloud_resample_schedule_reset = true` |
 | `cloud_resample_cold_alpha` (P) | 0 (0.05 in `careful_merge`) | R leaves cold (single-velocity) patches alone |
 | `amr_rho_units` | `code` | trigger thresholds in code units, in units of the mean dust density (`mean`), or `roche` |
 | `amr_rho_refine`, `amr_rho_derefine` | (required) | refine a level-l block at `refine * f^l`, coarsen it below `derefine * f^(l-1)` (`f = amr_rho_level_factor`) |
@@ -196,13 +192,9 @@ All in `<dust>` unless noted. The defaults are the validated production values; 
 | `amr_rho_refine_levels` | (none) | explicit refinement thresholds per level (starts with `amr_rho_refine`) |
 | `amr_rho_buffer` | 2 | buffer cells around dense cells |
 | `<mesh_refinement>/ncycle_check` | (AthenaK) | cycles between refinement checks (50 is enough with self-gravity) |
-| `load_balance_cloud_weight` | 4 | block cost = cells + weight x clouds for the load balance |
 | `particle_x3_bc` | outflow (reflect at a reflecting gas wall) | dust at non-periodic x3 faces |
 | `compensated_push` | false | compensated (Kahan) summation of the particle position update (imex2+, PC2, PC2 refinable clouds): the low-order part of each position is kept in 6 extra particle fields (17 -> 23 reals per particle), so the rounding error of each update (up to half the float64 spacing of the position) is not left to add up over many steps (in linear tests it leaves a grain pattern in the deposited density); off: bitwise unchanged |
-| `<gravity>/kdk_reuse` | true | reuse the closing field at the next opening solve when mesh, phase and dust mass are unchanged |
-| `<gravity>/guess` | `extrapolate` | linear extrapolation of the last two potentials; `previous`: the last potential |
 | `<gravity>/rtol`, `max_iterations` | 1e-10, 150 | multigrid convergence |
-| `<gravity>/setup` | `distributed` | `distributed`: each rank builds its own rows, rediscretized coarse levels, shear-phase updates of the changed rows only (scales, GPU); `reference`: replicated global matrices for accuracy checks on small problems |
 | `<gravity>/solver` | `multigrid` | the only solver |
 | `<gravity>/cfl` | 0.25 | time-step safety factor for the acceleration and free-fall limits |
 

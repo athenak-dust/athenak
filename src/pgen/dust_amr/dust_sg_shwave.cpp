@@ -49,6 +49,10 @@
 //! With sgw_dump_dt > 0 every rank also writes its particles (x, y, level, g, g_mode) at
 //! those times to sgw_force.<n>.r<rank>.csv, for maps of the force error near level
 //! jumps.
+//!
+//! <problem> defaults: sgw_amp 1e-4, sgw_nx -1, sgw_ny 1, rho0 (gas density) 1, sgw_dt 0.02,
+//! sgw_dump_dt 0 (off); etavk must be 0.  Also the common placement and history keys of
+//! dust_setup.hpp.
 
 #include <algorithm>
 #include <array>
@@ -416,7 +420,7 @@ void ProblemGenerator::DustSGShwave(ParameterInput *pin, const bool restart) {
   sgw.nlev = std::min(kMaxLev,
                       std::max(1, pmy_mesh_->max_level - pmy_mesh_->root_level + 1));
   if (sgw.ky == 0.0 || !(sgw.dt > 0.0) || !(sgw.ts > 0.0)) {
-    Fatal("invalid sgw_* or taus_1");
+    Fatal("invalid sgw_* or tau_s_1");
   }
   user_work_in_loop_func = Work;
   user_work_keeps_particles = true;   // Observe only reads the particles

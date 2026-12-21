@@ -9,7 +9,7 @@
 //! \brief definitions for DustGasDrag class: Lagrangian dust particles coupled to a
 //! Hydro gas by stiff mutual drag.  The module supports the imex2+ IMEX(4,3,2) method
 //! (Krapp et al. 2024) and the RK2 PC2 midpoint coupling (the hybrid with its split-BE
-//! fallback was retired).  Both use the particle-mesh scatter/gather method of  // retired-compat
+//! fallback was retired).  Both use the particle-mesh scatter/gather method of
 //! Yang & Johansen (2016) with exact momentum-conserving back-reaction (PMBR), and the
 //! O(N) closed-form per-cell drag solve of Benitez-Llambay, Krapp & Pessah (2019)
 //! generalized to per-particle stopping times.
@@ -64,13 +64,13 @@ enum class DustDeposit {ngp=0, cic=1, tsc=2};
 // per cycle.
 enum class DustStoppingTimeMode {species_fixed=0, particle_static=1, dynamic=2};
 
-// `local` is the regression baseline. `applya` executes one non-mutating coupled
-// operator application and then retains the local answer, for marginal-cost timing.
-// `dc1` and `dc2` unconditionally accept one and two fixed defect corrections.
-enum class DustDragSolver {local=0, applya=1, dc1=2, dc2=3, pcg=4, adaptive=5};
+// `local` is the regression baseline.  `dc1` and `dc2` unconditionally accept one and two
+// fixed defect corrections (the hidden <dust>/test_dc_nsweeps = N replaces that count,
+// dust.cpp); `pcg` solves the coupled system to its tolerance (the reference).
+enum class DustDragSolver {local=0, dc1=2, dc2=3, pcg=4};
 
 // Time coupling between the hydro RK update and particle drag: imex (imex2+) or pc2 (rk2).  The
-// hybrid coupling with its automatic split backward-Euler was retired.  // retired-compat
+// hybrid coupling with its automatic split backward-Euler was retired.
 enum class DustCoupling {imex=0, pc2=1};
 
 // Experimental transfer choices on the narrowly supported static-SMR path. The
@@ -1085,10 +1085,11 @@ void CloudParFor(const std::string &name, const int n, const Function &f) {
 // index (ord(k) for k < nidx, k itself for the particles appended since the index was built).
 // The index is a permutation of 0..nidx-1; with nidx > n (the index kept after a migration of
 // the stage left fewer particles than the index holds) its slots past the end are skipped, so
-// every particle 0..n-1 still runs once
+// every particle 0..n-1 still runs once.  (static: a header template holding a KOKKOS_LAMBDA, see
+// CloudFieldDepositT in dust_leaf_api.hpp)
 template <typename Function>
-void CloudParForOrdered(const std::string &name, const int n,
-                        const DvceArray1D<int> &ord, const int nidx, const Function &f) {
+static void CloudParForOrdered(const std::string &name, const int n,
+                               const DvceArray1D<int> &ord, const int nidx, const Function &f) {
   auto g = KOKKOS_LAMBDA(const int k) {
     const int p = (k < nidx) ? ord(k) : k;
     if (p < n) f(p);
@@ -1140,7 +1141,6 @@ class DustGasDrag {
   bool is_shearing_box;      // <shearing_box> block present
   bool is_stratified;        // vertical gravity (3D shearing box only)
   Real qshear, omega0;       // shearing box parameters (0 if no shearing box)
-  Real const_accel_phi = 0.0; // constant azimuthal particle acceleration (2-D r-z, PC2)
   Real dt_cfl;               // particle CFL number for transport timestep
   Real taus_max;             // largest stopping time over all species
   Real taus_min;             // smallest stopping time over all species
@@ -1207,7 +1207,7 @@ class DustGasDrag {
   int cloud_merge_interval = 10;      // cycles between coarsening passes
   static constexpr Real cloud_merge_min_mass = 0.5;   // a merge commits only with >= this
                                                      // fraction of m_ref (constant)
-  // merge passes on a physical-time schedule (cloud_merge_schedule = time,
+  // merge passes on a physical-time schedule (given or default
   // cloud_merge_dt_omega) instead of every cloud_merge_interval cycles, and a burst of passes
   // every cloud_merge_burst_interval cycles for cloud_merge_burst_dt_omega / omega0 after each
   // regrid that deleted blocks
@@ -1305,7 +1305,7 @@ class DustGasDrag {
   Real cloud_resample_m0 = -1.0;       // ... root cloud mass (<= 0: the merge pass's value)
   unsigned long long cloud_resample_pass = 0, cloud_resample_removed = 0;
   // resampling at planned physical times t0 + k dt instead of every N cycles
-  bool cloud_resample_by_time = false;      // <dust>/cloud_resample_schedule = time
+  bool cloud_resample_by_time = false;      // cloud_resample_dt(_omega) given or default
   Real cloud_resample_dt = 0.0;             // ... interval in code time (cloud_resample_dt, or
                                             //     cloud_resample_dt_omega / <shearing_box>/omega0)
   static constexpr Real cloud_resample_t0 = 0.0;   // ... time origin of the planned times
@@ -1323,7 +1323,7 @@ class DustGasDrag {
                                       // left to stage X
   int cloud_merge_pass = 0;           // pass counter (walk rotation)
   unsigned long long cloud_coarsen_events = 0, cloud_coarsen_in = 0;
-  unsigned long long cloud_coarsen_reject = 0, cloud_far_release = 0;  // retired-compat
+  unsigned long long cloud_coarsen_reject = 0, cloud_far_release = 0;
   int cloud_split_buffer = 0;         // refined dust region reaches this many next-coarser
                                       // cells beyond the refined gas
   DvceArray1D<int> split_np, split_off;  // device split work arrays, kept between cycles
@@ -1398,7 +1398,6 @@ class DustGasDrag {
   }
   Real drag_rtol, drag_atol;
   int drag_iter_max, drag_diagnostic_interval;
-  Real adaptive_order_c, adaptive_rtol_max, adaptive_tref, adaptive_state_floor;
 
   // deposited fields, dimensioned (nmb, nvar, ncells3, ncells2, ncells1)
   DvceArray5D<Real> qdep;    // [0]=Q, [1-3]=P/predictor impulse, [4]=feedback rate
@@ -1527,15 +1526,11 @@ class DustGasDrag {
   const char *rst_ord_p = nullptr, *rst_ord_tag_p = nullptr;
   std::size_t rst_ord_bytes = 0, rst_ord_tag_bytes = 0;
   void ApplyRestartOrder(const bool exact);   // collective
-  // hidden <dust>/test_cloud_ord_budget = bytes: a smaller limit of the dust state than
-  // kDustStateMaxBytes for the cell-order records (tests of the omitted path); read only when
-  // given (no entry in the parameter dump otherwise).  A given value is kept in the restart
-  // header like any key: a continuation removes it with dust/test_cloud_ord_budget=-1
-  std::int64_t test_cloud_ord_budget = -1;
   // the resolved species table of the input (record species_table); a restart
   // compares the file's record with it and stops on any difference
   std::string species_record;
   bool species_record_found = false;
+  bool species_legacy_noted = false;   // (the NOTE of a legacy species record, once)
   int SplitAndMergeClouds();   // returns the number of clouds split
   int CloudInstantSwitch();    // cloud_split_max_level: returns the clouds whose level changed
   // cloud_split_max_level: the density of the 3-D trigger, every plain cloud above L with the
@@ -1580,7 +1575,7 @@ class DustGasDrag {
   // offset at a time (UpdateShear3D: rebuilt when the offset changes), from the finest-cell boxes
   // of the slots, the slots near the inner / outer x1 face and the reach of every local block
   bool shear3d = false;
-  bool shear3d_route_fix = true;   // <dust>/cloud_shear_route_time (test: false = AthenaK's time)
+  bool shear3d_route_fix = true;   // !<dust>/test_shear_route_start (true: the start-of-step offset)
   // the same for point particles (instant_switch, uniform / static / AMR) in a 3-D shearing
   // box, <dust>/shear_route_time (default true; false = AthenaK's time).  ShearRouteTime: the time
   // whose shear offset a particle crossing an x1 face at this migration needs (the end of the step
@@ -1734,19 +1729,19 @@ class DustGasDrag {
   std::string solver_src_ = "the default of this run";
   bool solver_default_dc1_ = false;
   void NoteLocalNotDefault() const;
-  int cloud_dc_sweeps = 1;       // 1: dc1, 2: dc2
-  bool cloud_dc1_opcheck = false;   // test_cloud_dc1_opcheck: the operator-consistency test
-  // (D M G x of the correction goes to dmom, free at that point of the stage)
+  int cloud_dc_sweeps = 1;       // 1: dc1, 2: dc2 (N with test_dc_nsweeps = N)
+  // hidden <dust>/test_dc_nsweeps = N (1..kDcSweepsMax; 0 or absent: off): the number of
+  // defect-correction sweeps of drag_solver = dc1 / dc2, clouds and point particles (dust.cpp)
+  static constexpr int kDcSweepsMax = 16;
+  int dc_nsweeps_test_ = 0;      // the key (0: off)
+  std::string dc_nsweeps_key_ = "test_dc_nsweeps";   // the name it was read by
+  int point_dc_sweeps = 1;       // point particles, dc1 / dc2: 1 / 2 (N with the key)
   // <dust>/amr_profile: exchange, pack, operator kernel, reverse add,
   double dc_prof_t_[5] = {0.0};
   long long dc_prof_n_[5] = {0};  // correction (fenced seconds and calls, this rank)
   DvceArray5D<Real> dc_cfield;   // coarse buffer of the blocking u* exchange
   MeshBoundaryValuesCC *pbval_dc = nullptr;   // blocking u* exchange (own communicator)
   ShearingBoxCC *psbox_dc = nullptr;          // ... its shear-periodic x1 part
-  // the operator check: second field, its coarse buffer, gathers and results of both paths,
-  // the particle velocities and rates before the gather
-  DvceArray5D<Real> dc_tfield, dc_tcfield, dc_res_a, dc_res_b;
-  DvceArray2D<Real> dc_gath_a, dc_gath_b, dc_psave;
   void EnsureCloudDcField(DvceArray5D<Real> &f, const int nslot_min);
   void ExchangeUstarBlocking(DvceArray5D<Real> &field, DvceArray5D<Real> &cfield);
   // the operator of the correction, D M G field, 2-D and 3-D clouds (dust_imex3d_dc.cpp;
@@ -1762,24 +1757,14 @@ class DustGasDrag {
                              const bool own_weights);
   void CloudDefectCorrection(Driver *pdrive, int stage);   // 2-D and 3-D clouds
   // the consistent gas / dust split of the IMEX residual by the overlap weights
-  // (imex_consistent_gas; 2-D clouds, and 3-D clouds without the center rule; dust_imex3d.cpp),
-  // and the 2-D part of the operator check (dust_cloud2d_dc.cpp)
+  // (imex_consistent_gas; 2-D clouds, and 3-D clouds without the center rule; dust_imex3d.cpp)
   template <class LTT>
   void CloudImplicitConsistencyOverlapT(const LTT &lt, Driver *pdrive, int stage);
-  void CloudDcOpCheck2D(Driver *pdrive, int stage);
   // (slot, 3, k, j, i): r of the overlap split, 2-D and 3-D (halo slots forwarded)
   DvceArray5D<Real> cloud_res_ovl;
-  DvceArray5D<Real> dc_res_c;      // the operator check: result with the clouds' own weights
-  long long dc_cnt2d_[2] = {0, 0};  // the operator check: nt > cache (same shape), lobed
   // hidden <dust>/test_qrho_diag = N: the Q/rho line every N cycles (dust_dtdiag.cpp)
   int qrho_diag_ = 0;
   void QrhoDiag(Driver *pdrive, int stage);
-  void CloudDcOpCheckPoison();
-  void CloudDcOpCheckBefore(Driver *pdrive, int stage);
-  void CloudDcOpCheckAfterKick(Driver *pdrive, int stage);
-  void CloudDcOpCheckDmom(Driver *pdrive, int stage);
-  void CloudDcSkipCheck(Driver *pdrive, int stage);   // the floor's overlap-skip, by a full gather
-  Real dc_check_[8] = {0.0};     // the operator check of the stage (max differences)
   // density_only: component 0 alone (the density trigger; components 1-3 stay zero)
   void DepositCloudDensity3D(DvceArray5D<Real> &f, const int species = -1,
                              const bool density_only = false);
@@ -1839,7 +1824,7 @@ class DustGasDrag {
   // (ResampleClouds3D fills them, ResampleClouds reduces and prints; dust_resample.cpp)
   double rxv_acc[48] = {0.0};
   unsigned long long rxv_events = 0;   // audited R calls (the same on every rank)
-  // <gravity>/kdk_reuse: after a recording GatherGravityAcceleration into the same
+  // <gravity>/test_kdk_reuse: after a recording GatherGravityAcceleration into the same
   // array, at the same time and with no other gather since (the exchanged field is still
   // that one), recompute only the clouds whose gather inputs (position, mass, level code,
   // anchor) changed since (split children, released lobes, migrated or reordered clouds);
@@ -1882,7 +1867,7 @@ class DustGasDrag {
   int ResampleCloudsT(const LTT &lt, const bool local);
   // timing diagnostic: storage order of the particles
   int cloud_sort_interval = 0;        // reorder every this many cycles (0: never)
-  // <dust>/point_sort_interval: point particles (no refinable clouds) reordered by
+  // <dust>/test_point_sort_interval: point particles (no refinable clouds) reordered by
   // (block, k, j, i) every this many cycles (0: never); sorts done and their fenced seconds
   int point_sort_interval = 0;
   // <dust>/compensated_push: the particle drift adds the increment dt*v (built from
@@ -1900,7 +1885,7 @@ class DustGasDrag {
   DvceArray2D<int> sort_spare_i;
   void SortParticles();
   // an index of the particles in (block, cell) order for the two production cloud
-  // kernels, without moving them (cloud_order_interval = N: rebuilt every N cycles and whenever
+  // kernels, without moving them (test_cloud_order_interval = N: rebuilt every N cycles and whenever
   // the check at the end of RefineClouds fails; 0: off; default 8 on the production PC2 path)
   int cloud_order_interval = 0;
   DvceArray1D<int> cloud_ord;
@@ -2027,7 +2012,6 @@ class DustGasDrag {
   // exchange of the operator is the stage's u* exchange (ExchangeUstarBlocking: shear collection,
   // x3 values), the additive one the general deposit remap (DepRemapPlan, as the deposits)
   bool point_dc_general = false;
-  bool point_dc_opcheck = false;   // hidden <dust>/test_point_dc_opcheck: the operator check
   Real dc_point_sh_ = 0.0;         // the stage's ImplicitShearShift (the point gather / deposit)
   void PointCopyExchange(DvceArray5D<Real> &field);
   void PointOperatorParticles(DvceArray5D<Real> &field, DvceArray5D<Real> &result, Real a_dt,
@@ -2035,8 +2019,6 @@ class DustGasDrag {
   void GlobalDot(DvceArray5D<Real> &left, DvceArray5D<Real> &right, Real value[3]);
   void GlobalPreconditionedNorm(DvceArray5D<Real> &residual, Real value[3]);
   int StrictPCG(Real a_dt, bool residual_is_current);
-  Real AdaptiveErrorBound(Real a_dt, Real residual_norm, Real &state_scale,
-                          Real &acceptance_target);
   TaskStatus SendUstar(Driver *pdrive, int stage);
   TaskStatus RecvUstar(Driver *pdrive, int stage);
   TaskStatus SendUstarShr(Driver *pdrive, int stage);
@@ -2057,7 +2039,7 @@ class DustGasDrag {
   // per cell for the cloud gathers instead of three
   DvceArray5D<Real> gravity_force_pack_;
   DvceArray2D<Real> gravity_gather_rsnap_;   // x, y, z, mass at the last gather
-  // the particle accelerations of the recording gathers (the kept field of <gravity>/kdk_reuse)
+  // the particle accelerations of the recording gathers (the kept field of <gravity>/test_kdk_reuse)
   // live in two persistent buffers used in turn (a selective regather reads the old values
   // while it writes the new ones): no device allocation and free (each a device
   // synchronization) whenever the cloud count of the rank changes.  Each new view is zeroed as

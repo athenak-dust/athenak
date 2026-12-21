@@ -1,5 +1,6 @@
-# 3-D stratified streaming instability in the shearing box (ou24-like set-up: Stokes number 0.314,
-# Z = 0.02, initial H_p = 0.025 H, eta v_K = 0.05 c_s), box 0.2 H x 0.2 H x 0.4 H.
+# 3-D stratified streaming instability in the shearing box (set-up like run ou24 of Li, Youdin &
+# Simon 2018: Stokes number 0.314, Z = 0.02, initial H_p = 0.025 H, eta v_K = 0.05 c_s), box
+# 0.2 H x 0.2 H x 0.4 H.
 # Root 64 x 64 x 128 (320/H) with 16^3 blocks, adaptive refinement to 1280/H (num_levels = 3).
 # Refinable dust clouds, refinable_mode = default (G with alpha 0.2 and the leaf-size tolerance,
 # R every 0.25/Omega; no stage X in a 3-D shearing box).  The dust density trigger in code units
@@ -121,14 +122,13 @@ particle_x3_bc = outflow
 <problem>
 pgen_name = dust_si_strat
 user_hist = true
-check_equilibrium = false
 rho0 = 1.0
-etavk = 0.05
+etavk = 0.05                    # eta*v_K (radial forcing a_x = 2*omega0*etavk)
 H_p_1 = 0.025                   # initial particle-layer thickness (H = 1)
-stratified_dust_sampling = gaussian
+stratified_dust_sampling = gaussian  # equal-mass root parents with z ~ N(0, H_p)
 nsh_vertical = true             # NSH drift equilibrium of each height
-vertical_bc = li2018
-cloud_root_random = true
-root_placement = random
-random_seed = 3
-dust_moments_hist = true
+vertical_bc = li2018            # outflow z boundaries + gas mass renormalization (Li et al. 2018)
+cloud_root_random = true        # root parents split to the leaves as refinable clouds
+root_placement = random         # root parents at random positions
+random_seed = 3                 # seed of the random placements
+dust_moments_hist = true        # mass moments msum, mvx, mvz, mz2 in the history

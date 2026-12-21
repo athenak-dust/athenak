@@ -15,6 +15,7 @@
 
 #include "parameter_input.hpp"
 #include "coordinates/coordinates.hpp"
+#include "diffusion/parabolic_process.hpp"
 #include "driver/driver.hpp"
 #include "tasklist/task_list.hpp"
 
@@ -37,6 +38,7 @@ namespace particles {class Particles;}
 namespace dust {class DustGasDrag;}
 namespace gravity {class SelfGravity;}
 namespace units {class Units;}
+namespace gravity {class Gravity;}
 
 //----------------------------------------------------------------------------------------
 //! \class MeshBlockPack
@@ -78,17 +80,23 @@ class MeshBlockPack {
   particles::Particles *ppart=nullptr;
   dust::DustGasDrag *pdust=nullptr;
   gravity::SelfGravity *pgrav=nullptr;
+  // upstream multigrid gravity (src/gravity/gravity.*); our self-gravity is pgrav
+  gravity::Gravity *pmggrav=nullptr;
 
   // units (needed to convert code units to cgs for, e.g., cooling or radiation)
   units::Units *punit=nullptr;
 
   // map for task lists which operate over all MeshBlocks in this MeshBlockPack
   std::map<std::string, std::shared_ptr<TaskList>> tl_map;
+  std::vector<parabolic::ParabolicProcessDescriptor> parabolic_processes;
 
   // functions
   void AddPhysics(ParameterInput *pin);
   void AddMeshBlocks(ParameterInput *pin);
   void AddCoordinates(ParameterInput *pin);
+  void RegisterParabolicProcess(parabolic::ParabolicProcessDescriptor process) {
+    parabolic_processes.push_back(process);
+  }
 
  private:
   // data

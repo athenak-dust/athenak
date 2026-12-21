@@ -11,16 +11,19 @@
 //! of streaming_linear; Athena (C) twin: streaming2d_linmulti.c).
 //!
 //! Inputs (<problem>, code units; the eigenvector from an external solver, e.g. ZY21's
-//! matrix): kx, kz, etavk, rho0, eps (total, checked), and
+//! matrix): kx, kz, etavk, rho0, and
 //!   drhog_re/_im, dugx_*, dugp_*, dugz_*    gas density and radial / AZIMUTHAL / vertical
 //!                                           velocity amplitudes
-//!   eps_s                                   dust-to-gas ratio of species s = 1..N
 //!   drhop_*_s, dvpx_*_s, dvpp_*_s, dvpz_*_s density and velocity amplitudes of species s
-//! with the species' stopping times <dust>/taus_s (legacy keys).  Fields (YJ16 Eqs. 46-47):
+//! with the species of <dust>: stopping times tau_s_s (or stokes_s), dust-to-gas ratios
+//! epsilon_s (s = 1..N; the optional total <dust>/epsilon is checked against their sum) and
+//! ppc_s particles per cell, the same perfect square for every species.  rho0 defaults to 1;
+//! <problem>/cold_start (default zy21) and lattice (default square) admit only these values.
+//! Fields (YJ16 Eqs. 46-47):
 //!   even (rho, u_x, u_phi, v_x, v_phi): f = [Re f cos(kx x) - Im f sin(kx x)] cos(kz z)
 //!   odd  (u_z, v_z):                    f = -[Re f sin(kx x) + Im f cos(kx x)] sin(kz z)
-//! Particles: <particles>/ppc = N x (a perfect square); each species has its own square
-//! quiet-start sub-lattice of ppc/N particles per cell (the species' lattices coincide
+//! Particles: each species has its own square
+//! quiet-start sub-lattice of ppc_s particles per cell (the species' lattices coincide
 //! before the shift), shifted by the complex-amplitude cold start of Zhu & Yang (2021,
 //! App. A): the first-order shift (their eq. A5) plus the second-order shifts (eq. A7) that
 //! remove the 2k+-, 2kz z and 2kx x harmonics, with A_s = (drhop_re_s + i drhop_im_s)/
@@ -120,9 +123,6 @@ enum {SA_AR, SA_AI, SA_VXR, SA_VXI, SA_VPR, SA_VPI, SA_VZR, SA_VZI, SA_VNX, SA_V
 //! start of ZY21 App. A on one square sub-lattice per species.
 
 void ProblemGenerator::StreamingLinearMulti(ParameterInput *pin, const bool restart) {
-  // stop on <dust> abundance/sampling keys: the species are given by the legacy
-  // <dust>/nspecies + taus_N and the dust-to-gas ratios by <problem>/eps_N
-  dust::RequireLegacySpeciesInit(pin, "streaming_linear_multi");
   user_hist_func = StreamingLinearMultiHistory;
   Mesh *pm = pmy_mesh_;
   kx_ = pin->GetReal("problem","kx");
@@ -162,19 +162,19 @@ void ProblemGenerator::StreamingLinearMulti(ParameterInput *pin, const bool rest
     }
   }
   // species: dust-to-gas ratios, stopping times, NSH drift, eigenvector amplitudes
+  const dust::SpeciesTable &spt = dust::Species(pin);
+  if (spt.abundance != "epsilon" || spt.Generated() || !spt.equal_ppc) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "Multi-species streaming test requires epsilon_N and the same ppc_N for "
+              << "every species" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   std::vector<Real> eps(ns), taus(ns);
   Real epstot = 0.0;
   for (int s=0; s<ns; ++s) {
-    eps[s] = pin->GetReal("problem","eps_" + std::to_string(s+1));
+    eps[s] = static_cast<Real>(spt.value[s]);
     taus[s] = pmbp->pdust->taus.h_view(s);
     epstot += eps[s];
-  }
-  if (pin->DoesParameterExist("problem","eps") &&
-      fabs(pin->GetReal("problem","eps") - epstot) > 1.0e-10*epstot) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "<problem>/eps = " << pin->GetReal("problem","eps") << " differs from "
-              << "the sum of eps_s = " << epstot << std::endl;
-    std::exit(EXIT_FAILURE);
   }
   Real ugx, ugp;
   std::vector<Real> vnx, vnp;
@@ -245,8 +245,8 @@ void ProblemGenerator::StreamingLinearMulti(ParameterInput *pin, const bool rest
   if (nmb > 0 && (npart != ppc_int*nmb*ncells || ppc_s*ns != ppc_int ||
                   npar1d*npar1d != ppc_s || ppc_s < 1)) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "Multi-species streaming test requires <particles>/ppc = nspecies x "
-              << "(a perfect square), got ppc = " << ppc_int << " for " << ns
+              << "Multi-species streaming test requires ppc_N = a perfect square for every "
+              << "species, got sum(ppc_N) = " << ppc_int << " for " << ns
               << " species" << std::endl;
     std::exit(EXIT_FAILURE);
   }

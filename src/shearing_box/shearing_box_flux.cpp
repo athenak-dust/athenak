@@ -402,6 +402,7 @@ TaskStatus ShearingBoxCC::RecvFluxMatch(DvceFaceFld5D<Real> &flx, Reconstruction
         break;
       case ReconstructionMethod::ppm4:
       case ReconstructionMethod::ppmx:
+      case ReconstructionMethod::teno:
       case ReconstructionMethod::wenoz:
         PPMX_RemapFlx(member, 3, nx2+3, eps, a_, ust);
         break;

@@ -37,10 +37,8 @@ def run(args, name, input_name, overrides):
                'mesh/nghost=4', 'mesh/nx1=16', 'mesh/nx2=8', 'mesh/nx3=8',
                'meshblock/nx1=8', 'meshblock/nx2=8', 'meshblock/nx3=8',
                'hydro/reconstruct=wenoz', 'time/tlim=0.1', 'time/cfl_number=0.2',
-               'time/ndiag=100', 'dust/coupling=imex', 'dust/experimental_3d=true',
-               'dust/experimental_static_smr=true', 'dust/experimental_mpi=true',
-               'dust/experimental_smr_transfer=refinable_cloud',
-               'dust/cloud_p1_split=true',
+               'time/ndiag=100', 'dust/coupling=imex',
+               'dust/amr_pic=refinable_cloud',
                'dust/cloud_merge=false',
                'dust/cloud_resample=false', *overrides]
     for option in options:
@@ -100,11 +98,12 @@ def main():
     manifest = dict(binary=str(args.binary), ranks=args.ranks,
                     sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest())
     (args.scratch/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
-    mixture = ['particles/ppc=3', 'problem/eps_1=0.2', 'problem/eps_2=0.5',
-               'problem/eps_3=0.3', 'dust/taus_1=0.1', 'dust/taus_2=0.03', 'dust/taus_3=1']
+    mixture = ['dust/ppc_1=1', 'dust/ppc_2=1', 'dust/ppc_3=1', 'dust/epsilon_1=0.2',
+               'dust/epsilon_2=0.5', 'dust/epsilon_3=0.3', 'dust/tau_s_1=0.1',
+               'dust/tau_s_2=0.03', 'dust/tau_s_3=1']
     result = {}
     for stiff in (False, True):
-        opts = mixture+(['dust/taus_1=0.0001'] if stiff else [])
+        opts = mixture+(['dust/tau_s_1=0.0001'] if stiff else [])
         key = 'stiff' if stiff else 'resolved'
         coarse = damping_result(run(args, key, 'dust_damping.athinput', opts))
         fine = damping_result(run(args, key+'_half', 'dust_damping.athinput',
@@ -117,8 +116,8 @@ def main():
     # Root parents keep the representation consistent when only part of the grid refines.
     # dusty_wave_amr provides the independent damped-wave eigenmode history.
     root = ['problem/cloud_root_random=true', 'problem/root_placement=lattice',
-            'problem/user_hist=true', 'problem/eps_1=1',
-            'dust/nspecies=1', 'particles/ppc=1', 'dust/taus_1=0.1',
+            'problem/user_hist=true', 'dust/epsilon_1=1',
+            'dust/nspecies=1', 'dust/ppc_1=1', 'dust/tau_s_1=0.1',
             'mesh/x2min=-0.25', 'mesh/x2max=0.25',
             'mesh/x3min=-0.25', 'mesh/x3max=0.25',
             'output1/dt=0.1', 'output1/data_format=%.16e']
@@ -128,7 +127,7 @@ def main():
     assert fixture.is_file()
     for mixed in (False, True):
         opts = root+(['mesh_refinement/refinement=static',
-                      'mesh_refinement/num_levels=2', 'refined_region1/level=1',
+                      'refined_region1/level=1',
                       'refined_region1/x1min=0', 'refined_region1/x1max=0.5',
                       'refined_region1/x2min=-0.25', 'refined_region1/x2max=0.25',
                       'refined_region1/x3min=-0.25', 'refined_region1/x3max=0.25']

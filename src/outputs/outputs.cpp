@@ -265,6 +265,14 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
         opar.single_file_per_rank = pin->GetOrAddBoolean(opar.block_name,
           "single_file_per_rank", false);
         opar.coarsen_factor = pin->GetInteger(opar.block_name,"coarsen_factor");
+        // a slice is one cell thick, so it cannot be coarsened
+        if (opar.coarsen_factor < 1 || (opar.coarsen_factor > 1 &&
+            (opar.slice1 || opar.slice2 || opar.slice3))) {
+          std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                    << std::endl << "<" << opar.block_name << ">: coarsen_factor must be "
+                    << ">= 1, and 1 for a slice" << std::endl;
+          exit(EXIT_FAILURE);
+        }
         opar.compute_moments = pin->GetOrAddBoolean(opar.block_name,
           "compute_moments", false);
         pnode = new CoarsenedBinaryOutput(pin,pm,opar);
@@ -289,6 +297,13 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
           opar.nbin2 = 0;
           opar.logscale2 = true;
         }
+        // nbin2 > 0 makes a 2-D pdf of variable and variable_2
+        if (opar.nbin < 1 || opar.nbin2 < 0) {
+          std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                    << std::endl << "<" << opar.block_name << ">: nbin must be >= 1 "
+                    << "and nbin2 >= 0 (0 = one-dimensional pdf)" << std::endl;
+          exit(EXIT_FAILURE);
+        }
         pnode = new PDFOutput(pin,pm,opar);
         pout_list.insert(pout_list.begin(),pnode);
       } else if (opar.file_type.compare("bin") == 0) {
@@ -310,8 +325,7 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
       } else if (opar.file_type.compare("pbin") == 0) {
         // the particle real columns (positions, velocities, mass, stopping time) as float32
         // (default) or float64 (precision = double); the block table is
-        // always float64.  The value is added to the parameters, so that a restart keeps it (a
-        // restart file of an older code without it continues in double, ApplyRenamedKeys)
+        // always float64.  The value is added to the parameters, so that a restart keeps it
         {
           const std::string prec = pin->GetOrAddString(opar.block_name, "precision", "single");
           if (prec != "single" && prec != "double") {

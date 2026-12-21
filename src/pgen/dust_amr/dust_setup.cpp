@@ -75,7 +75,7 @@ bool DustActive(Mesh *pm) {
 
 //----------------------------------------------------------------------------------------
 //! \fn ReadSpecies
-//! \brief eps_s and taus_s of every species.
+//! \brief eps_s (epsilon_N, or Z_N with allow_z) and taus_s of every species.
 
 void ReadSpecies(ParameterInput *pin, MeshBlockPack *pmbp, const bool allow_z,
                  std::vector<Real> &eps, std::vector<Real> &taus) {
@@ -83,14 +83,8 @@ void ReadSpecies(ParameterInput *pin, MeshBlockPack *pmbp, const bool allow_z,
   const int ns = (pdust != nullptr) ? pdust->nspecies : 0;
   eps.resize(ns);
   taus.resize(ns);
-  // <problem>/eps_N: the legacy abundance keys (the reference-density ratio of every species)
-  const bool has_eps = pin->DoesParameterExist("problem", "eps_1");
-  for (int s=0; s<ns; ++s) {
-    eps[s] = has_eps ? pin->GetReal("problem", "eps_" + std::to_string(s+1))
-                     : pdust->dust_to_gas/static_cast<Real>(ns);
-    taus[s] = pdust->taus.h_view(s);
-  }
-  if (pdust != nullptr && dust::Species(pin).new_init) {
+  for (int s=0; s<ns; ++s) taus[s] = pdust->taus.h_view(s);
+  if (pdust != nullptr) {
     const dust::SpeciesTable &spt = dust::Species(pin);
     if (spt.abundance == "Z" && !allow_z) {
       Fatal("Z_N (column ratios) need the stratified 3-D set-up of dust_si_strat; use "
@@ -342,7 +336,6 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
           "placement, or the 3-D root parents");
   }
   const dust::SpeciesTable *spt = &dust::Species(pin);
-  const bool new_init = spt->new_init;
   // species_distribution = continuous: implemented for 3-D point particles drawn as root
   // parents on a uniform mesh (the per-particle stopping times must not meet cloud splitting,
   // merging or resampling, which group particles by species)
@@ -352,8 +345,8 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
     Fatal("species_distribution = continuous: 3-D point particles on a uniform mesh, drawn with "
           "<problem>/cloud_root_random = true (no refinable clouds, no mesh refinement)");
   }
-  // the stratified set-up of the new species keys (per-species H_p, Z_N)
-  const bool strat_setup = new_init && sd.on;
+  // the stratified set-up (per-species H_p, Z_N)
+  const bool strat_setup = sd.on;
   const std::vector<Real> &hps = sd.hp, &finside = sd.finside, &wnorm = sd.wnorm;
   const bool redraw = sd.redraw;
   auto &indcs = pm->mb_indcs;
@@ -374,20 +367,16 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
   int npart_permb = npart/nmb;
   int ncells = indcs.nx1*indcs.nx2*indcs.nx3;
   int ppc_int = npart_permb/ncells;
-  // the new keys: ppc_total = sum of ppc_N particles per cell; equal ppc_N keep the
-  // legacy interleaved layout, unequal ones put each species in a block of slots
-  const bool sblocks = new_init && !spt->equal_ppc;
-  const int ptot = new_init ? spt->ppc_total : nspec;
-  const bool bad_layout = new_init ?
+  // ppc_total = sum of ppc_N particles per cell; equal ppc_N give the interleaved layout,
+  // unequal ones put each species in a block of slots
+  const bool sblocks = !spt->equal_ppc;
+  const int ptot = spt->ppc_total;
+  const bool bad_layout =
       ((!random_placement && ((npart_permb != ppc_int*ncells) || (ppc_int != ptot))) ||
-       (random_placement && (npart % ptot != 0))) :
-      ((!random_placement &&
-        ((npart_permb != ppc_int*ncells) || (ppc_int % nspec != 0))) ||
-       (random_placement && (npart % nspec != 0)));
+       (random_placement && (npart % ptot != 0)));
   if (bad_layout) {
-    Fatal("lattice placement requires <particles>/ppc to be an integer multiple of "
-          "<dust>/nspecies; random placement requires the total number of particles per rank "
-          "to be divisible by <dust>/nspecies (new keys: the sum of ppc_N per cell)");
+    Fatal("lattice placement requires sum(ppc_N) particles in every cell; random placement "
+          "requires the number of particles per rank to be a multiple of sum(ppc_N)");
   }
   // the slot layout of a cell (q % ptot -> species and index within it) and, per species, its
   // ppc and the side of its square / cubic sub-lattice (0 if it is not a square / cube)
@@ -395,12 +384,12 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
   DualArray1D<int> lay_ppc("nsh_lay_ppc", nspec), lay_n2("nsh_lay_n2", nspec);
   DualArray1D<int> lay_n3("nsh_lay_n3", nspec);
   for (int k=0; k<ptot; ++k) {
-    int sp = k % nspec, kk = k/nspec;
-    if (new_init) spt->SlotSpecies(k, sp, kk);
+    int sp = 0, kk = 0;
+    spt->SlotSpecies(k, sp, kk);
     lay_s.h_view(k) = sp; lay_k.h_view(k) = kk;
   }
   for (int sp=0; sp<nspec; ++sp) {
-    const int pp = new_init ? spt->ppc[sp] : 1;
+    const int pp = spt->ppc[sp];
     const int n2 = static_cast<int>(std::lround(std::sqrt(static_cast<double>(pp))));
     const int n3 = static_cast<int>(std::lround(std::cbrt(static_cast<double>(pp))));
     lay_ppc.h_view(sp) = pp;
@@ -428,7 +417,7 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
       }
     }
   }
-  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // new keys: sum of ppc_N
+  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // the sum of ppc_N
   std::uint64_t random_seed = static_cast<std::uint64_t>(
       pin->GetOrAddInteger("problem","random_seed",1));
   auto &taus_ = pmbp->pdust->taus;
@@ -437,17 +426,16 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
   for (int s=0; s<nspec; ++s) {
     spdat.h_view(s,0) = vx[s];
     spdat.h_view(s,1) = vp[s];
-    // unequal ppc_N: eps_s rho0/ppc_s; legacy and equal ppc_N: the same value
-    // as eps_s rho0 nspec/ppc, written as before (bit for bit the legacy masses)
+    // unequal ppc_N: eps_s rho0/ppc_s; equal ppc_N: the same value written as
+    // eps_s rho0 nspec/ppc (bit for bit the masses of the former <problem>/eps_N inputs)
     spdat.h_view(s,2) = sblocks ? eps[s]*rho0/static_cast<Real>(spt->ppc[s])
                                 : eps[s]*rho0*static_cast<Real>(nspec)/ppc;
   }
   spdat.template modify<HostMemSpace>();
   spdat.template sync<DevExeSpace>();
-  // the new species keys: per species the target and the actual dust mass (all
-  // ranks) in the log; Z with column_normalization = domain is scaled to Z M_gas(box) exactly
+  // per species the target and the actual dust mass (all ranks) in the log; Z with
+  // column_normalization = domain is scaled to Z M_gas(box) exactly
   auto species_audit = [&](const bool allow_rescale) {
-    if (!new_init) return;
     auto prs = ppar->prtcl_rdata;
     auto pis = ppar->prtcl_idata;
     const int np = ppar->nprtcl_thispack;
@@ -559,15 +547,13 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
         Fatal("stratified_dust_sampling = gaussian: root_placement = random");
       }
       place.gauss = true;
-      if (new_init) {   // per-species H_p
+      {   // per-species H_p
         DualArray1D<Real> hd("nsh_species_hp", nspec);
         for (int sp=0; sp<nspec; ++sp) hd.h_view(sp) = hps[sp];
         hd.template modify<HostMemSpace>();
         hd.template sync<DevExeSpace>();
         place.shp = hd.d_view;
         place.hp = hps[0];
-      } else {
-        place.hp = hps[0];   // the single <problem>/dust_hp
       }
       // truncation: the same total dust mass (the equal masses are unchanged, all
       // samples inside), so the dust density inside is higher by 1/erf(zcut/(sqrt(2) Hp)); the
@@ -575,14 +561,11 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
       place.zcut = sd.zcut;
       if (place.zcut > 0.0 && global_variable::my_rank == 0) {
         std::cout << "# dust_zcut: Gaussian truncated to |z| < " << place.zcut;
-        if (new_init && !redraw) {   // epsilon_N, full_profile, domain: cut
-          std::cout << ", the mass of the profile inside only (new species keys)" << std::endl;
-        } else if (new_init) {   // redraw: all of the column inside, per species
+        if (!redraw) {   // epsilon_N, full_profile, domain: cut
+          std::cout << ", the mass of the profile inside only" << std::endl;
+        } else {   // redraw: all of the column inside, per species
           std::cout << ", redraw: all of Z Sigma_g A inside, density inside x 1/f_in (per species, "
                     << "the mass audit below)" << std::endl;
-        } else {
-          std::cout << ", density inside x " << 1.0/std::erf(place.zcut/(std::sqrt(2.0)*place.hp))
-                    << std::endl;
         }
       }
     }
@@ -643,7 +626,6 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
     // stratified dust on the root parents (masses times exp(-z^2/2 Hp^2), dust_vz0 added to
     // vz), before the split
     const bool strat = sd.on;
-    const Real shp = (strat && !new_init) ? hps[0] : 1.0;
     const Real svz0 = strat ? sd.vz0 : 0.0;
     // a uniform dust vz on the root parents (dust_damping_amr); with vz_mirror its sign
     // follows z (a state mirrored about z = 0, the image of a box with reflecting x3 faces)
@@ -651,18 +633,18 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
     const bool tvzm = d.vz_mirror;
     const bool gsamp = place.gauss;
     const Real gfac = std::sqrt(2.0*M_PI)*place.hp/place.lz;
-    // per species: the Gaussian factor of the equal masses and the H_p of the weights (legacy:
-    // the single values; per species, the Gaussian masses times the fraction of
-    // the profile inside the sampling range, so a truncated profile carries less mass)
+    // per species: the Gaussian factor of the equal masses and the H_p of the weights (the
+    // Gaussian masses times the fraction of the profile inside the sampling range, so a
+    // truncated profile carries less mass)
     // redraw: the gaussian masses without f_in (all of the column inside), the
     // weights times 1/f_in
     DualArray1D<Real> sgf("nsh_species_gfac", nspec), shpv("nsh_species_hpw", nspec);
     DualArray1D<Real> swn("nsh_species_wnorm", nspec);
     for (int sp=0; sp<nspec; ++sp) {
-      sgf.h_view(sp) = new_init && strat ? std::sqrt(2.0*M_PI)*hps[sp]/place.lz*
-                                           (redraw ? 1.0 : finside[sp]) : gfac;
-      shpv.h_view(sp) = new_init && strat ? hps[sp] : shp;
-      swn.h_view(sp) = (new_init && strat) ? wnorm[sp] : 1.0;
+      sgf.h_view(sp) = strat ? std::sqrt(2.0*M_PI)*hps[sp]/place.lz*
+                               (redraw ? 1.0 : finside[sp]) : gfac;
+      shpv.h_view(sp) = strat ? hps[sp] : 1.0;
+      swn.h_view(sp) = strat ? wnorm[sp] : 1.0;
     }
     sgf.template modify<HostMemSpace>(); sgf.template sync<DevExeSpace>();
     shpv.template modify<HostMemSpace>(); shpv.template sync<DevExeSpace>();
@@ -766,8 +748,7 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
     if (strat && global_variable::my_rank == 0) {
       std::cout << "# stratified dust (3-D root " << (canonical_root ? "particles" : "clouds")
                 << "): Hp = ";
-      if (new_init) {for (int sp=0; sp<nspec; ++sp) std::cout << (sp ? "/" : "") << hps[sp];}
-      else std::cout << shp;
+      for (int sp=0; sp<nspec; ++sp) std::cout << (sp ? "/" : "") << hps[sp];
       std::cout << ", vz0 = " << svz0 << ", sampling "
                 << (gsamp ? "gaussian (equal masses)" : "weight") << (nshz ? ", NSH(z)" : "")
                 << std::endl;
@@ -1023,12 +1004,11 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
   // stratified point particles (lattice or random placement): dust masses times
   // exp(-z^2/2 Hp^2), dust_vz0 added to vz (the 3-D root parents got it in their set-up)
   if (sd.on && !cloud_root_random) {
-    // the new keys: per-species H_p; legacy: the single dust_hp
-    const Real hp = hps[0];
+    // per-species H_p
     DualArray1D<Real> hpv("nsh_strat_hp", nspec), wnv("nsh_strat_wnorm", nspec);
     for (int sp=0; sp<nspec; ++sp) {
-      hpv.h_view(sp) = new_init ? hps[sp] : hp;
-      wnv.h_view(sp) = new_init ? wnorm[sp] : 1.0;   // redraw: 1/f_in
+      hpv.h_view(sp) = hps[sp];
+      wnv.h_view(sp) = wnorm[sp];   // redraw: 1/f_in
     }
     hpv.template modify<HostMemSpace>(); hpv.template sync<DevExeSpace>();
     wnv.template modify<HostMemSpace>(); wnv.template sync<DevExeSpace>();
@@ -1055,8 +1035,9 @@ void PlaceParticles(ParameterInput *pin, Mesh *pm, const DustInit &d) {
     if (global_variable::my_rank == 0) {
       const Real hgas = pmbp->phydro->peos->eos_data.iso_cs/
                         pin->GetReal("shearing_box", "omega0");
-      std::cout << "# stratified dust: H = " << hgas << ", Hp = " << hp << ", vz0 = " << vz0
-                << std::endl;
+      std::cout << "# stratified dust: H = " << hgas << ", Hp = ";
+      for (int sp=0; sp<nspec; ++sp) std::cout << (sp ? "/" : "") << hps[sp];
+      std::cout << ", vz0 = " << vz0 << std::endl;
     }
   }
   if (!cloud_root_random) species_audit(true);   // lattice / random placement
@@ -1212,7 +1193,7 @@ bool SpeciesHistory(HistoryData *pdata, Mesh *pm) {
        Kokkos::Sum<Real>(s3));
     pdata->hdata[h] = s0; pdata->hdata[h+1] = s1; pdata->hdata[h+2] = s2; pdata->hdata[h+3] = s3;
     pdata->nhist = h + 4;
-    // with <dust>/x3_ghost_deposit = drop: the momentum of the dropped back-reaction deposits
+    // with <dust>/test_x3_ghost_deposit = drop: the momentum of the dropped back-reaction deposits
     const auto &ds = pm->pmb_pack->pdust->pbval_dm->dropped_sum;
     if (ds.size() == 3 && pdata->nhist + 3 <= NHISTORY_VARIABLES) {
       const char *dl[3] = {"dropmx", "dropmy", "dropmz"};

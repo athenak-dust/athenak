@@ -51,11 +51,10 @@
 //! checked).  The file is written as <name>.tmp and renamed when it is complete.  Writing reads
 //! the particle arrays only: the run state is not changed.
 //!
-//! Format version 3 (hidden test key, off by default; needs zlib at build time):
+//! Format version 3 (the default where zlib is available at build time; hidden key):
 //!
 //!   <output2>
-//!   test_pbin_compress   = shuffle_deflate   # none (default): format version 2 as above
-//!   test_pbin_chunk_rows = 1048576           # optional: rows per chunk at most
+//!   test_pbin_compress   = shuffle_deflate   # none: format version 2 as above
 //!
 //! stores every particle column losslessly compressed; the block columns, the preamble, the
 //! text header and the footer are as in version 2.  Each rank cuts its rows of a column into
@@ -330,8 +329,7 @@ ParticleBinaryOutput::ParticleBinaryOutput(ParameterInput *pin, Mesh *pm,
   }
   // hidden: format version 3 with compressed particle columns, the default
   // where zlib is available (test_pbin_compress = none writes version 2).  The value is added to
-  // the parameters, so that a restart keeps it (a restart file of an older code without it
-  // continues uncompressed, ApplyRenamedKeys)
+  // the parameters, so that a restart keeps it
   {
 #if ATHENA_HAVE_ZLIB
     const char *cdef = "shuffle_deflate";
@@ -357,16 +355,6 @@ ParticleBinaryOutput::ParticleBinaryOutput(ParameterInput *pin, Mesh *pm,
 #endif
   }
   chunk_rows_ = kChunkRowsDefault;
-  if (pin->DoesParameterExist(op.block_name, "test_pbin_chunk_rows")) {
-    const int rows = pin->GetInteger(op.block_name, "test_pbin_chunk_rows");
-    if (rows < 1) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                << "Output block '" << op.block_name << "': test_pbin_chunk_rows must be "
-                << "positive" << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-    chunk_rows_ = static_cast<std::uint64_t>(rows);
-  }
   mkdir("pbin", 0775);
 }
 
@@ -655,7 +643,7 @@ void ParticleBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       chunk_start[r+1] = Add(chunk_start[r], Mul(npc, NumChunks(counts[r], chunk_rows_)));
     }
     if (chunk_start[nranks] > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
-      PbinFail("too many compressed chunks; raise test_pbin_chunk_rows");
+      PbinFail("too many compressed chunks");
     }
 #if MPI_PARALLEL_ENABLED
     rank_stored.assign(static_cast<std::size_t>(nranks)*npc, 0);
@@ -777,12 +765,8 @@ void ParticleBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       h << "stopping_time_mode = " << mode << "  # stopping_time (column or constant) is the "
         << "value each particle uses\n";
       // the resolved species table: stopping-time source, abundance (epsilon_N
-      // or Z_N with its normalization), ppc_N and H_p_N; legacy inputs keep the old lines
+      // or Z_N with its normalization), ppc_N and H_p_N
       const dust::SpeciesTable &spt = dust::Species(pin);
-      if (!spt.new_init) {
-        h << "dust_to_gas = " << pd->dust_to_gas << "  # the <dust>/dust_to_gas key only; a "
-          << "problem generator may set its own abundances (e.g. <problem>/eps_N, see [input])\n";
-      }
       h << "back_reaction = " << (pd->back_reaction ? 1 : 0) << "\n";
       std::string table = spt.Describe("");
       table = table.substr(table.find('\n') + 1);   // nspecies is written above
@@ -797,7 +781,7 @@ void ParticleBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
         h << "species." << s << " = input_index " << (s + 1) << ", tau_s "
           << ((s < taus.extent_int(0)) ? taus(s) : std::nan(""));
         if (spt.omega_ref > 0.0) h << ", stokes " << spt.tau_s[s]*spt.omega_ref;
-        if (spt.new_init) h << ", " << spt.abundance << " " << spt.value[s] << ", ppc " << spt.ppc[s];
+        h << ", " << spt.abundance << " " << spt.value[s] << ", ppc " << spt.ppc[s];
         if (!spt.hp.empty()) h << ", H_p " << spt.hp[s];
         h << "\n";
       }

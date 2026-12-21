@@ -509,123 +509,7 @@ int DustGasDrag::StrictPCG(Real a_dt, bool residual_is_current) {
 }
 
 //----------------------------------------------------------------------------------------
-//! Conservative adaptive candidate bound and its mass-weighted state scale.
-
-Real DustGasDrag::AdaptiveErrorBound(Real a_dt, Real residual_norm, Real &state_scale,
-                                     Real &acceptance_target) {
-  auto &indcs = pmy_pack->pmesh->mb_indcs;
-  int is=indcs.is, js=indcs.js, ks=indcs.ks;
-  int nx1=indcs.nx1, nx2=indcs.nx2, nx3=indcs.nx3;
-  int nmb=pmy_pack->nmb_thispack;
-  int ncells=nmb*nx3*nx2*nx1;
-  bool three_d=pmy_pack->pmesh->three_d;
-  auto &mbsize=pmy_pack->pmb->mb_size;
-  auto &u0=pmy_pack->phydro->u0;
-  auto &qdep_=qdep;
-  auto &x=ustar;
-
-  Real eps_local=0.0;
-  Kokkos::parallel_reduce("dust_adapt_eps",Kokkos::RangePolicy<>(DevExeSpace(),0,ncells),
-  KOKKOS_LAMBDA(const int idx, Real &maximum) {
-    int q=idx;
-    int i=q%nx1; q/=nx1;
-    int j=q%nx2; q/=nx2;
-    int k=q%nx3; q/=nx3;
-    int m=q;
-    int ii=i+is, jj=j+js, kk=k+ks;
-    maximum=fmax(maximum,qdep_(m,0,kk,jj,ii)/u0(m,IDN,kk,jj,ii));
-  },Kokkos::Max<Real>(eps_local));
-
-  particles::Particles *ppar=pmy_pack->ppart;
-  auto &pr=ppar->prtcl_rdata;
-  auto &pi=ppar->prtcl_idata;
-  int npart=ppar->nprtcl_thispack;
-  Real cmax_local=0.0;
-  Kokkos::parallel_reduce("dust_adapt_cmax",Kokkos::RangePolicy<>(DevExeSpace(),0,npart),
-  KOKKOS_LAMBDA(const int p, Real &maximum) {
-    maximum=fmax(maximum,a_dt/(pr(IPTS,p)+a_dt));
-  },Kokkos::Max<Real>(cmax_local));
-  Real maxima_local[2]={eps_local,cmax_local}, maxima[2];
-#if MPI_PARALLEL_ENABLED
-  int ierr=MPI_Allreduce(maxima_local,maxima,2,MPI_ATHENA_REAL,MPI_MAX,MPI_COMM_WORLD);
-  if (ierr != MPI_SUCCESS) SolverFatal("MPI_Allreduce failed for adaptive maxima");
-#else
-  maxima[0]=maxima_local[0]; maxima[1]=maxima_local[1];
-#endif
-  ++solver_reduction_count;
-  solver_last_epsmax=maxima[0];
-
-  Real gas_state_local=0.0;
-  Kokkos::parallel_reduce("dust_adapt_gas_state",
-  Kokkos::RangePolicy<>(DevExeSpace(),0,ncells),KOKKOS_LAMBDA(const int idx,Real &sum) {
-    int q=idx;
-    int i=q%nx1; q/=nx1;
-    int j=q%nx2; q/=nx2;
-    int k=q%nx3; q/=nx3;
-    int m=q;
-    int ii=i+is, jj=j+js, kk=k+ks;
-    Real vol=mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
-    if (three_d) vol*=mbsize.d_view(m).dx3;
-    Real usq=SQR(x(m,0,kk,jj,ii))+SQR(x(m,1,kk,jj,ii))+SQR(x(m,2,kk,jj,ii));
-    sum+=vol*u0(m,IDN,kk,jj,ii)*usq;
-  },gas_state_local);
-
-  auto gids=pmy_pack->gids;
-  int scheme=static_cast<int>(deposit);
-  Real particle_state_local=0.0;
-  Kokkos::parallel_reduce("dust_adapt_particle_state",
-  Kokkos::RangePolicy<>(DevExeSpace(),0,npart),KOKKOS_LAMBDA(const int p,Real &sum) {
-    int m=pi(PGID,p)-gids;
-    int ip,jp,kp;
-    Real wx[3],wy[3],wz[3];
-    PMWeights(pr(IPX,p),mbsize.d_view(m).x1min,mbsize.d_view(m).x1max,nx1,is,
-              scheme,ip,wx);
-    PMWeights(pr(IPY,p),mbsize.d_view(m).x2min,mbsize.d_view(m).x2max,nx2,js,
-              scheme,jp,wy);
-    if (three_d) {
-      PMWeights(pr(IPZ,p),mbsize.d_view(m).x3min,mbsize.d_view(m).x3max,nx3,ks,
-                scheme,kp,wz);
-    } else {
-      kp=ks; wz[0]=0.0; wz[1]=1.0; wz[2]=0.0;
-    }
-    Real gu[3]={0.0,0.0,0.0};
-    int clo=three_d?0:1,chi=three_d?2:1;
-    for (int c=clo;c<=chi;++c) for (int b=0;b<3;++b) for (int a=0;a<3;++a) {
-      Real w=wz[c]*wy[b]*wx[a];
-      int kk=kp+c-1,jj=jp+b-1,ii=ip+a-1;
-      gu[0]+=w*x(m,0,kk,jj,ii);
-      gu[1]+=w*x(m,1,kk,jj,ii);
-      gu[2]+=w*x(m,2,kk,jj,ii);
-    }
-    Real cj=a_dt/(pr(IPTS,p)+a_dt);
-    Real vx=pr(IPVX,p)+cj*(gu[0]-pr(IPVX,p));
-    Real vy=pr(IPVY,p)+cj*(gu[1]-pr(IPVY,p));
-    Real vz=pr(IPVZ,p)+cj*(gu[2]-pr(IPVZ,p));
-    sum+=pr(IPM,p)*(vx*vx+vy*vy+vz*vz);
-  },particle_state_local);
-
-  Real state_local=gas_state_local+particle_state_local,state_global;
-#if MPI_PARALLEL_ENABLED
-  ierr=MPI_Allreduce(&state_local,&state_global,1,MPI_ATHENA_REAL,MPI_SUM,MPI_COMM_WORLD);
-  if (ierr != MPI_SUCCESS) SolverFatal("MPI_Allreduce failed for adaptive state scale");
-#else
-  state_global=state_local;
-#endif
-  ++solver_reduction_count;
-  state_scale=std::sqrt(std::max(state_global,0.0));
-
-  Real epsilon=maxima[0];
-  Real theta=epsilon/(1.0+epsilon);
-  Real response=(1.0+epsilon)*std::sqrt((1.0+epsilon)*theta*theta+maxima[1]*theta);
-  Real outer_dt=pmy_pack->pmesh->dt;
-  Real rtol_step=std::min(adaptive_rtol_max,
-                          adaptive_order_c*std::pow(outer_dt/adaptive_tref,3));
-  acceptance_target=drag_atol+rtol_step*std::max(state_scale,adaptive_state_floor);
-  return response*residual_norm;
-}
-
-//----------------------------------------------------------------------------------------
-//! Build the local guess and execute the selected correction/strict/adaptive path.
+//! Build the local guess and execute the selected correction or the strict PCG.
 
 TaskStatus DustGasDrag::SolveCoupledStage(Driver *pdrive, int stage) {
   auto started=std::chrono::steady_clock::now();
@@ -655,45 +539,13 @@ TaskStatus DustGasDrag::SolveCoupledStage(Driver *pdrive, int stage) {
   solver_last_error_bound=-1.0;
   solver_last_acceptance_target=-1.0;
   solver_last_state_scale=-1.0;
-  if (drag_solver == DustDragSolver::applya) {
-    ApplyCoupledOperator(x,ap,a_dt);
-  } else if (drag_solver == DustDragSolver::dc1 ||
-             drag_solver == DustDragSolver::dc2 ||
-             drag_solver == DustDragSolver::adaptive) {
-    // Fixed defect correction: DC1/adaptive take one sweep and DC2 takes two. DC2 is
+  if (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2) {
+    // Fixed defect correction: DC1 takes one sweep and DC2 takes two. DC2 is
     // deliberately accepted after its second sweep without a residual reduction or a
     // PCG fallback, giving a deterministic two-ApplyA production cost.
-    int nsweeps=(drag_solver == DustDragSolver::dc2)?2:1;
-    for (int sweep=0;sweep<nsweeps;++sweep) {
+    // (point_dc_sweeps: 1 / 2 for dc1 / dc2, N with the hidden test_dc_nsweeps = N)
+    for (int sweep=0;sweep<point_dc_sweeps;++sweep) {
       ApplyDefectCorrection(x,ap,a_dt);
-    }
-    if (drag_solver == DustDragSolver::adaptive) {
-      ApplyCoupledOperator(x,ap,a_dt);
-      par_for("dust_adaptive_true_r",DevExeSpace(),0,nmb1,ks,ke,js,je,is,ie,
-      KOKKOS_LAMBDA(const int m,const int k,const int j,const int i) {
-        for (int d=0;d<3;++d) {
-          r(m,d,k,j,i)=u0(m,IM1+d,k,j,i)+qdep_(m,1+d,k,j,i)-ap(m,d,k,j,i);
-        }
-      });
-      Real norm2[3];
-      GlobalPreconditionedNorm(r,norm2);
-      Real residual_norm=std::sqrt(std::max(norm2[0]+norm2[1]+norm2[2],0.0));
-      solver_last_residual=residual_norm;
-      Real state_scale,target;
-      Real bound=AdaptiveErrorBound(a_dt,residual_norm,state_scale,target);
-      solver_last_error_bound=bound;
-      solver_last_acceptance_target=target;
-      solver_last_state_scale=state_scale;
-      if (bound <= target) {
-        solver_last_fast_accept=true;
-        ++solver_fast_accept_count;
-      } else {
-        solver_last_iterations=StrictPCG(a_dt,true);
-        ++solver_pcg_stage_count;
-        if (global_variable::my_rank == 0) {
-          ++solver_pcg_iteration_hist[static_cast<std::size_t>(solver_last_iterations)];
-        }
-      }
     }
   } else if (drag_solver == DustDragSolver::pcg) {
     solver_last_iterations=StrictPCG(a_dt,false);
@@ -703,7 +555,6 @@ TaskStatus DustGasDrag::SolveCoupledStage(Driver *pdrive, int stage) {
     }
   }
 
-  if (point_dc_opcheck) CloudDcOpCheckPoison();   // (test_point_dc_opcheck)
   Kokkos::fence();
   solver_wall_seconds+=std::chrono::duration<double>(
       std::chrono::steady_clock::now()-started).count();

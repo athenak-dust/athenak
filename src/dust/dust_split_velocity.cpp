@@ -392,12 +392,6 @@ void DustGasDrag::ReadSplitVelocityKeys(ParameterInput *pin) {
       split_gb_mode = 0;
     } else if (v == "range") {
       split_gb_mode = 1;
-    } else if (v == "count") {   // retired-compat
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                << "<dust>/test_split_gradient_bound = count: the count rule of the mesh_gradient "
-                << "pieces was retired.  The range bound is used (range, the "
-                << "default): drop the key" << std::endl;   // retired-compat
-      std::exit(EXIT_FAILURE);
     } else {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
                 << "<dust>/test_split_gradient_bound must be none or range" << std::endl;

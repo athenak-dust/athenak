@@ -127,6 +127,6 @@ amr_sched2_level = 2
 pgen_name = dust_nsh
 user_hist = true
 rho0 = 1.0
-etavk = 0.05
-cloud_root_random = true
-root_placement = lattice
+etavk = 0.05  # eta*v_K (radial forcing a_x = 2*omega0*etavk)
+cloud_root_random = true  # root parents split to the leaves as refinable clouds
+root_placement = lattice  # root parents on a lattice

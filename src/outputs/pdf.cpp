@@ -26,6 +26,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -44,7 +45,7 @@
 // Constructor: also calls BaseTypeOutput base class constructor
 // this is not right yet
 PDFOutput::PDFOutput(ParameterInput *pin, Mesh *pm, OutputParameters op) :
-  BaseTypeOutput(pin, pm, op) , pdf_data(op.nbin2 == 0 ? 1 : 2, op.nbin, op.nbin2) {
+  BaseTypeOutput(pin, pm, op) , pdf_data(op.nbin2 > 0 ? 2 : 1, op.nbin, op.nbin2) {
   // create directories for outputs
   // create a new directory for each pdf
   std::string dir_name;
@@ -167,7 +168,9 @@ void PDFOutput::LoadOutputData(Mesh *pm) {
   // know beforehand which needs to be computed
   if (out_params.contains_derived) {
     ComputeDerivedVariable(out_params.variable, pm);
-    ComputeDerivedVariable(out_params.variable_2, pm);
+    // (variable_2 only for a 2-D pdf: it is not registered otherwise, and computing it
+    // would overwrite the first variable in derived_var)
+    if (pdf_data.pdf_dimension == 2) ComputeDerivedVariable(out_params.variable_2, pm);
   }
 
   // Pointer for initial determination
@@ -203,16 +206,18 @@ void PDFOutput::LoadOutputData(Mesh *pm) {
   auto result  = pdf_data.result_;
   auto scatter = pdf_data.scatter_result;
 
+  // the source arrays have one entry per cell including ghost zones (one cell in unused
+  // dimensions), and with AMR room for more MeshBlocks than this rank holds: copy [0,nmb)
   int nmb = pm->pmb_pack->nmb_thispack;
   int nx1 = indcs.nx1 + 2*indcs.ng;
-  int nx2 = indcs.nx2 + 2*indcs.ng;
-  int nx3 = indcs.nx3 + 2*indcs.ng;
+  int nx2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*indcs.ng) : 1;
+  int nx3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*indcs.ng) : 1;
 
   // Copy MeshBlock data from host to device
   DvceArray5D<Real> outvars_device("outvars_device", outvars.size(), nmb, nx3, nx2, nx1);
   for (std::size_t i = 0; i < outvars.size(); ++i) {
-      auto d_slice = Kokkos::subview(*(outvars[i].data_ptr),
-      Kokkos::ALL(), outvars[i].data_index, Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL());
+      auto d_slice = Kokkos::subview(*(outvars[i].data_ptr), std::make_pair(0, nmb),
+      outvars[i].data_index, Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL());
       auto d_target_slice = Kokkos::subview(outvars_device, i,
       Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL(), Kokkos::ALL());
       Kokkos::deep_copy(d_target_slice, d_slice);

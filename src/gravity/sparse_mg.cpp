@@ -211,9 +211,6 @@ void Scale(Real alpha, const Vector &x) {
   Kokkos::parallel_for("gravity_scale", Kokkos::RangePolicy<DevExeSpace>(0, n),
                        KOKKOS_LAMBDA(int i) { x(i) *= alpha; });
 }
-// <gravity>/test_device_mpi = true: the multigrid halo exchange hands device buffers to MPI
-// (needs a GPU-aware MPI; experimental, for timing), otherwise pinned host buffers.
-bool DeviceMpi() { return SgTest().device_mpi; }
 // <gravity>/test_halo_alltoallv = true: the former halo exchange (one MPI_Alltoallv per matrix-vector
 // product, blocking deep copies with global fences), kept for A/B timing.  Default: point-to-
 // point messages with the ranks that share halo entries only, copies queued on the device
@@ -550,7 +547,7 @@ struct SparseMultigrid::Impl {
   }
 
 #if MPI_PARALLEL_ENABLED
-  // The MPI-pattern switches (test_halo_alltoallv, test_project_fuse, test_device_mpi) come
+  // The MPI-pattern switches (test_halo_alltoallv, test_project_fuse) come
   // from the input: the same on every rank.  Collective (called right after MPI_Comm_dup).
   void CheckSwitches() {
     // the fused projection only where the probe finds rank-independent sums (collective:
@@ -1751,14 +1748,13 @@ struct SparseMultigrid::Impl {
   // send buffer is copied to the pinned host buffer on the device stream, one stream fence
   // before MPI, and the received values are copied back on the stream (the kernels that
   // read them follow on the same stream; the next exchange fences before MPI writes the
-  // host buffer again).  <gravity>/test_device_mpi = true hands the device buffers to MPI instead.
+  // host buffer again).
   void ExchangeHalo(Operator &op) {
     const int ns = op.send_peers.size(), nr = op.recv_peers.size();
     if (ns == 0 && nr == 0) return;
     DevExeSpace exec;
-    const bool device = DeviceMpi();
     const int nsend = op.send_device.extent_int(0);
-    if (!device && nsend > 0) {
+    if (nsend > 0) {
       Kokkos::deep_copy(exec, Kokkos::subview(op.send_host,std::make_pair(0,nsend)),
                         op.send_device);
     }
@@ -1770,9 +1766,8 @@ struct SparseMultigrid::Impl {
   void PostHalo(Operator &op) {
     const int ns = op.send_peers.size(), nr = op.recv_peers.size();
     if (ns == 0 && nr == 0) return;
-    const bool device = DeviceMpi();
-    Real *sbuf = device ? op.send_device.data() : op.send_host.data();
-    Real *rbuf = device ? op.recv_device.data() : op.ghost_host.data();
+    Real *sbuf = op.send_host.data();
+    Real *rbuf = op.ghost_host.data();
     auto *req = op.halo_requests.data();
     for (int q = 0; q < nr; ++q) {
       const int r = op.recv_peers[q];
@@ -1792,7 +1787,7 @@ struct SparseMultigrid::Impl {
     DevExeSpace exec;
     const int nrecv = op.recv_device.extent_int(0);
     MPI_Waitall(nr+ns, op.halo_requests.data(), MPI_STATUSES_IGNORE);
-    if (!DeviceMpi() && nrecv > 0) {
+    if (nrecv > 0) {
       Kokkos::deep_copy(exec, op.recv_device,
                         Kokkos::subview(op.ghost_host,std::make_pair(0,nrecv)));
     }
@@ -1812,7 +1807,7 @@ struct SparseMultigrid::Impl {
   // unprojected x travels while the mean is reduced; owner and receivers subtract the same mean
   void ProjectMultiply(const Vector &x, GlobalIndex global_size, Operator &op, const Vector &y) {
 #if MPI_PARALLEL_ENABLED
-    if (!nullspace || !fuse_projection || HaloAlltoallv() || DeviceMpi()) {
+    if (!nullspace || !fuse_projection || HaloAlltoallv()) {
       Project(x, global_size);
       Multiply(op, x, y);
       return;
@@ -1875,12 +1870,6 @@ struct SparseMultigrid::Impl {
 #if MPI_PARALLEL_ENABLED
     if (!HaloAlltoallv()) {
       ExchangeHalo(op);
-    } else if (DeviceMpi()) {
-      // GPU-aware MPI: the device buffers themselves (the pack must be complete first)
-      Kokkos::fence("gravity_halo_device_mpi");
-      MPI_Alltoallv(send.data(), op.send_counts.data(), op.send_offsets.data(),
-                    MPI_ATHENA_REAL, op.recv_device.data(), op.recv_counts.data(),
-                    op.recv_offsets.data(), MPI_ATHENA_REAL, comm);
     } else {
       Kokkos::deep_copy(op.send_host, send);
       MPI_Alltoallv(op.send_host.data(), op.send_counts.data(), op.send_offsets.data(),

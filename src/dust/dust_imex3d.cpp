@@ -614,9 +614,6 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
     } else {
       CloudParFor("dust_imex_consistent_dust_floor_storage", npart, body_f);
     }
-    // test_cloud_dc1_opcheck: the overlap part of every skipped cloud by the full gather (it
-    // must be exactly 0), and the share of the clouds that need the overlap gather
-    if (cloud_dc1_opcheck && skip) CloudDcSkipCheck(pdrive, stage);
     return;
   }
   PackGatherField3D(imex_resid);   // owners' values on the halo blocks
@@ -662,8 +659,7 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
 //! CloudImplicitConsistency3D, center rule off, written once): with G_c = rho (u*_c - u_c) the lumped
 //! change and D_c the kick's impulse deposit, r_c = (D_c - G_c)/(rho + Q_c); the gas takes
 //! G_c + rho r_c, every cloud v_p += c_p sum_c W_cp r_c with the weights of the Q deposit; the rates
-//! IPR* take dv / h as well, dmom the applied gas rate.  test_cloud_dc1_opcheck: the two closure
-//! checks (DC1_SHARECHECK).
+//! IPR* take dv / h as well, dmom the applied gas rate.
 
 template <class LTT>
 void DustGasDrag::CloudImplicitConsistencyOverlapT(const LTT &lt_in, Driver *pdrive, int stage) {
@@ -688,35 +684,6 @@ void DustGasDrag::CloudImplicitConsistencyOverlapT(const LTT &lt_in, Driver *pdr
   auto us = ustar;
   auto qp = qdep;
   auto dm = dmom;
-  const bool check = cloud_dc1_opcheck;
-  // (check) the cell closure max |dM_g + Q r - D| over max |D|, and sum V Q r of the owners' cells,
-  // from the old values, before they are changed below
-  Real cl_cell = 0.0, dmax = 0.0, sq[3] = {0.0, 0.0, 0.0};
-  if (check) {
-    const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
-    const int ncells = pmy_pack->nmb_thispack*nx3*nx2*nx1;
-    Kokkos::parallel_reduce("dust_cloud_split_check", Kokkos::RangePolicy<>(DevExeSpace(), 0, ncells),
-    KOKKOS_LAMBDA(const int idx, Real &a, Real &b, Real &s0, Real &s1, Real &s2) {
-      const int i = idx % nx1 + is;
-      const int j = (idx/nx1) % nx2 + js;
-      const int k = (idx/(nx1*nx2)) % nx3 + ks;
-      const int m = idx/(nx1*nx2*nx3);
-      const Real rho = u0(m,IDN,k,j,i), q = qp(m,0,k,j,i);
-      const Real inv = 1.0/(rho + q);
-      const Real vol = A::Measure(lt, m);
-      Real s[3];
-      for (int c=0; c<3; ++c) {
-        const Real g = rho*us(m,c,k,j,i) - u0(m,IM1+c,k,j,i);
-        const Real r = (dm(m,c,k,j,i) - g)*inv;
-        const Real dgas = g + rho*r;
-        a = fmax(a, fabs(dgas + q*r - dm(m,c,k,j,i)));
-        b = fmax(b, fabs(dm(m,c,k,j,i)));
-        s[c] = vol*q*r;
-      }
-      s0 += s[0]; s1 += s[1]; s2 += s[2];
-    }, Kokkos::Max<Real>(cl_cell), Kokkos::Max<Real>(dmax), Kokkos::Sum<Real>(sq[0]),
-       Kokkos::Sum<Real>(sq[1]), Kokkos::Sum<Real>(sq[2]));
-  }
   // the gas: G_c + rho r_c; r_c to the residual field (from the old values first)
   par_for(A::kDim == 3 ? "dust_imex_consistent_gas" : "dust_cloud2d_consistent_gas", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
@@ -754,38 +721,11 @@ void DustGasDrag::CloudImplicitConsistencyOverlapT(const LTT &lt_in, Driver *pdr
     const Real mp = pr(IPM,p);
     s0 += mp*cj*rv[0]; s1 += mp*cj*rv[1]; s2 += mp*cj*rv[2];
   };
-  if (!check) {
-    auto body1 = KOKKOS_LAMBDA(const int p) {Real a = 0.0, b = 0.0, c = 0.0; body(p, a, b, c);};
-    if (const int nord = CloudOrderLength(npart)) {
-      CloudParForOrdered(A::kDim == 3 ? "dust_imex_consistent_dust" : "dust_cloud2d_consistent_dust", npart, cloud_ord, nord, body1);
-    } else {
-      CloudParFor(A::kDim == 3 ? "dust_imex_consistent_dust_storage" : "dust_cloud2d_consistent_dust_storage", npart, body1);
-    }
-    return;
-  }
-  Real sp[3] = {0.0, 0.0, 0.0};
-  if (npart > 0) {
-    Kokkos::parallel_reduce("dust_cloud_consistent_dust_check",
-                            Kokkos::RangePolicy<>(DevExeSpace(), 0, npart), body,
-                            Kokkos::Sum<Real>(sp[0]), Kokkos::Sum<Real>(sp[1]),
-                            Kokkos::Sum<Real>(sp[2]));
-  }
-  Real mx[2] = {cl_cell, dmax};
-  Real sm[6] = {sp[0], sp[1], sp[2], sq[0], sq[1], sq[2]};
-#if MPI_PARALLEL_ENABLED
-  MPI_Allreduce(MPI_IN_PLACE, mx, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Allreduce(MPI_IN_PLACE, sm, 6, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
-#endif
-  if (global_variable::my_rank == 0) {
-    Real worst = 0.0, scale = 0.0;
-    for (int c=0; c<3; ++c) {
-      worst = std::max(worst, std::abs(sm[c] - sm[3+c]));
-      scale = std::max(scale, std::abs(sm[3+c]));
-    }
-    std::cout << std::setprecision(6) << "# DC1_SHARECHECK cycle " << pmy_pack->pmesh->ncycle
-              << " stage " << stage << " | cell: max |dM_g + Q r - D| " << mx[0] << " (|D| "
-              << mx[1] << ") | clouds' momentum - sum V Q r: " << worst << " (|sum V Q r| "
-              << scale << "; x " << sm[0] << " vs " << sm[3] << ")" << std::endl;
+  auto body1 = KOKKOS_LAMBDA(const int p) {Real a = 0.0, b = 0.0, c = 0.0; body(p, a, b, c);};
+  if (const int nord = CloudOrderLength(npart)) {
+    CloudParForOrdered(A::kDim == 3 ? "dust_imex_consistent_dust" : "dust_cloud2d_consistent_dust", npart, cloud_ord, nord, body1);
+  } else {
+    CloudParFor(A::kDim == 3 ? "dust_imex_consistent_dust_storage" : "dust_cloud2d_consistent_dust_storage", npart, body1);
   }
 }
 template void DustGasDrag::CloudImplicitConsistencyOverlapT<LeafTraversal>(const LeafTraversal &,

@@ -17,6 +17,10 @@
 //! particles with <problem>/particle_placement = random (default) or lattice.  <problem>/ba_*
 //! adds the 2-D diagnostic outputs of dust_snapshots.cpp.  Works in the 2D r-z shearing box
 //! (azimuthal components in IM3/IPVZ) and in 3D (azimuthal in IM2/IPVY, shear-periodic x1).
+//!
+//! <problem> keys: etavk (required: eta v_K, the radial gas forcing 2 Omega etavk), rho0
+//! (gas density, default 1), the ba_* keys of dust_snapshots.cpp, and the common placement and
+//! history keys of dust_setup.hpp.
 
 #include <iostream>
 #include <string>

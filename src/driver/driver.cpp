@@ -17,6 +17,7 @@
 #include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
+#include "coordinates/coordinates.hpp"
 #include "outputs/outputs.hpp"
 #include "hydro/hydro.hpp"
 #include "eos/eos.hpp"
@@ -29,10 +30,66 @@
 #include "dust/dust.hpp"
 #include "gravity/self_gravity.hpp"
 #include "gravity/restart.hpp"
+#include "gravity/gravity.hpp"
+#include "utils/utils.hpp"
 
 #if MPI_PARALLEL_ENABLED
 #include <mpi.h>
 #endif
+
+namespace {
+
+[[noreturn]] void DriverFatalError(const char *file, int line, const std::string &msg) {
+  std::cout << "### FATAL ERROR in " << file << " at line " << line << std::endl
+            << msg << std::endl;
+  std::exit(EXIT_FAILURE);
+}
+
+// The multigrid potential phi changes only in MGGravityDriver::Solve (every stage of a
+// cycle) and is not carried through a regrid: it belongs to the current mesh only if the
+// last solve saw this mesh and converged (MGGravityDriver::phi_mesh_seq).  Before the
+// first solve of a run it is zero; after a regrid not yet seen by a solve it is indexed
+// by the old blocks (wrong blocks, or past its end if this rank now has more blocks).
+bool MGPotentialCurrent(Mesh *pm) {
+  auto *pmg = pm->pmb_pack->pmggrav;
+  return pmg == nullptr || pmg->pmgd->phi_mesh_seq == pm->GetAMRLoadBalanceUpdateSeq();
+}
+
+// Solve the multigrid potential again if it is not current, and keep it.  Only after the
+// main loop (Driver::Finalize): a solve during the run would change the evolution, since
+// the next stage solve starts from phi.  Collective; every rank calls it.
+void EnsureMGPotential(Driver *pdrv, Mesh *pm) {
+  if (MGPotentialCurrent(pm)) return;
+  pm->pmb_pack->pmggrav->pmgd->Solve(pdrv, 0);
+}
+
+// Load and write one output.  An output of grav_phi when phi is not current (the initial
+// outputs, before the first solve; during the run only after a solve that failed to
+// converge, which also stops the run: the stage solves of a cycle come after the previous
+// cycle's regrid and before this cycle's outputs) is not written for this frame: no file,
+// file_number and last_time advance as usual, one warning per output block.  Every rank
+// takes the same branch.  (In-loop outputs write the potential of the last stage's
+// density, as upstream; static and zero-step runs get theirs from the solve in
+// Driver::Finalize.)
+void MakeOutput(BaseTypeOutput *out, Mesh *pm, ParameterInput *pin) {
+  if (out->needs_mg_phi && !MGPotentialCurrent(pm)) {
+    if (!out->mg_phi_skip_warned && global_variable::my_rank == 0) {
+      std::cout << "### WARNING: <" << out->out_params.block_name << "> (grav_phi): the "
+                << "multigrid potential has not been solved for this mesh yet (or its "
+                << "last solve failed to converge); the frame "
+                << out->out_params.file_number << " at time " << pm->time << " (cycle "
+                << pm->ncycle << ") is not written.  The potential is first solved "
+                << "in the first stage of the first cycle." << std::endl;
+    }
+    out->mg_phi_skip_warned = true;
+    out->SkipOutputFile(pm, pin);
+    return;
+  }
+  out->LoadOutputData(pm);
+  out->WriteOutputFile(pm, pin);
+}
+
+} // namespace
 
 //----------------------------------------------------------------------------------------
 // constructor, initializes data structures and parameters
@@ -250,6 +307,8 @@ Driver::Driver(ParameterInput *pin, Mesh *pmesh, Real wtlim, Kokkos::Timer* ptim
          << "Valid choices are [rk1,rk2,rk3,rk4,imex2,imex2+,imex3]." << std::endl;
       exit(EXIT_FAILURE);
     }
+
+    ValidateSTSConfiguration(pmesh);
   }
 
   // The final explicit stage of imex2+ (beta = 0, gam0 = 1, gam1 = 0) leaves u unchanged:
@@ -300,6 +359,153 @@ void Driver::SetImEx2PlusCoefficients(Real gamma_new) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn Driver::ResetSTSController()
+//! \brief Clear cycle-local STS controller state.
+
+void Driver::ResetSTSController() {
+  sts.enabled = false;
+  sts.integrator = parabolic::STSIntegrator::none;
+  sts.sweep = STSSweep::none;
+  sts.dt_cycle = 0.0;
+  sts.dt_sweep = 0.0;
+  sts.dt_parabolic_min = std::numeric_limits<float>::max();
+  sts.nstages = 0;
+  sts.current_stage = 0;
+  sts.coeffs = parabolic::RKL2Coefficients{};
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Driver::ValidateSTSConfiguration()
+//! \brief Validate global STS settings against registered diffusion processes.
+
+void Driver::ValidateSTSConfiguration(Mesh *pm) {
+  int nsts_processes = 0;
+  const parabolic::ParabolicProcessDescriptor *first_sts_process = nullptr;
+  bool has_hydro_sts = false;
+  bool has_mhd_sts = false;
+
+  for (const auto &process : pm->pmb_pack->parabolic_processes) {
+    if (!process.UsesSTS()) {
+      continue;
+    }
+    ++nsts_processes;
+    if (first_sts_process == nullptr) {
+      first_sts_process = &process;
+    }
+    has_hydro_sts |= process.owner == parabolic::ParabolicProcessOwner::hydro;
+    has_mhd_sts |= process.owner == parabolic::ParabolicProcessOwner::mhd;
+  }
+
+  if (pm->sts_integrator == parabolic::STSIntegrator::none) {
+    if (first_sts_process != nullptr) {
+      DriverFatalError(__FILE__, __LINE__,
+                       "Parabolic process '" + first_sts_process->name +
+                       "' selects STS, but <time>/sts_integrator = none");
+    }
+    return;
+  }
+
+  if (nsts_processes == 0) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "<time>/sts_integrator = rkl2 requires at least one active "
+                     "diffusion process with *_integrator = sts");
+  }
+  if (pm->pmb_pack->pionn != nullptr) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "STS is not supported with <ion-neutral> physics");
+  }
+  // the dust module assembles its own hydro task list, which has no parabolic stages:
+  // the STS sweeps would do nothing (and the explicit step leaves the STS diffusion out)
+  if (pm->pmb_pack->pdust != nullptr) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "STS diffusion is not supported with the <dust> module");
+  }
+  // our self-gravity kicks change u0 around the explicit step, and primitives and
+  // ghost zones are refreshed only at the end of the cycle: the post-sweep would read
+  // stale ones
+  if (pm->pmb_pack->pgrav != nullptr) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "STS diffusion is not supported with <gravity>/enabled = true");
+  }
+  if (pm->pmb_pack->prad != nullptr) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "Hydro/MHD STS diffusion is not supported with <radiation> physics");
+  }
+  if (pm->pmb_pack->pcoord->is_special_relativistic ||
+      pm->pmb_pack->pcoord->is_general_relativistic ||
+      pm->pmb_pack->pcoord->is_dynamical_relativistic) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "STS diffusion currently supports only Newtonian Hydro and MHD");
+  }
+
+  hydro::Hydro *phydro = pm->pmb_pack->phydro;
+  if (has_hydro_sts && phydro != nullptr &&
+      (phydro->porb_u != nullptr || phydro->psbox_u != nullptr)) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "Hydro STS is not supported with shearing-box or orbital advection");
+  }
+
+  mhd::MHD *pmhd = pm->pmb_pack->pmhd;
+  if (has_mhd_sts && pmhd != nullptr &&
+      (pmhd->porb_u != nullptr || pmhd->porb_b != nullptr ||
+       pmhd->psbox_u != nullptr || pmhd->psbox_b != nullptr)) {
+    DriverFatalError(__FILE__, __LINE__,
+                     "MHD STS is not supported with shearing-box or orbital advection");
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Driver::RefreshSTSCycleState()
+//! \brief Refresh cycle-local STS controller data from the Mesh timestep budget.
+
+void Driver::RefreshSTSCycleState(Mesh *pm) {
+  ResetSTSController();
+  sts.integrator = pm->sts_integrator;
+  sts.dt_cycle = pm->dt;
+  sts.dt_parabolic_min = pm->dt_parabolic_sts;
+
+  if (sts.integrator == parabolic::STSIntegrator::none || sts.dt_cycle <= 0.0 ||
+      sts.dt_parabolic_min >= std::numeric_limits<float>::max()) {
+    return;
+  }
+
+  sts.dt_sweep = 0.5*sts.dt_cycle;
+  sts.nstages = parabolic::ComputeRKL2StageCount(sts.dt_sweep,
+                                                 sts.dt_parabolic_min);
+  sts.enabled = sts.nstages > 0;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Driver::BeginSTSSweep()
+//! \brief Initialize the controller for one pre- or post-RK parabolic sweep.
+
+void Driver::BeginSTSSweep(Mesh *pm, STSSweep sweep) {
+  RefreshSTSCycleState(pm);
+  if (sts.enabled) {
+    sts.sweep = sweep;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Driver::SetSTSStage()
+//! \brief Set the coefficients for one RKL2 stage.
+
+void Driver::SetSTSStage(int stage) {
+  sts.current_stage = stage;
+  sts.coeffs = parabolic::ComputeRKL2Coefficients(stage, sts.nstages);
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Driver::EndSTSSweep()
+//! \brief Clear sweep-local state.
+
+void Driver::EndSTSSweep() {
+  sts.sweep = STSSweep::none;
+  sts.current_stage = 0;
+  sts.coeffs = parabolic::RKL2Coefficients{};
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn Driver::ExecuteTaskList()
 //! \brief Perform tasks over all MeshBlocks for the TaskList specified by string "tl".
 //! Integer argument "stage" can be used to indicate at which step in overall algorithm
@@ -345,6 +551,8 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
   if (pmesh->pmb_pack->pgrav != nullptr) {
     pmesh->pmb_pack->pgrav->Solve(pmesh->time);
   }
+  // (the multigrid potential is not solved here, as upstream: its first solve is in the
+  // first stage; MakeOutput skips an initial grav_phi frame)
 
   //---- Step 2.  Compute time step (if problem involves time evolution)
   hydro::Hydro *phydro = pmesh->pmb_pack->phydro;
@@ -366,13 +574,13 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
     }
 
     pmesh->NewTimeStep(tlim);
+    RefreshSTSCycleState(pmesh);
   }
 
   //---- Step 3.  Cycle through output Types and load data / write files.
   if (!res_flag) { // only write outputs at the beginning of the run
     for (auto &out : pout->pout_list) {
-      out->LoadOutputData(pmesh);
-      out->WriteOutputFile(pmesh, pin);
+      MakeOutput(out, pmesh, pin);
     }
   }
 
@@ -408,12 +616,14 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
 //! until a relevant stopping criteria is found (e.g. t > tlim). Calls AMR driver, and
 //! performs outputs. Updates counters like (ncycle, time, etc.)
 
-void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
+void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdflag) {
   if (global_variable::my_rank == 0) {
     std::cout << "\nSetup complete, executing task list(s)...\n" << std::endl;
   }
 
   if (time_evolution == TimeEvolution::tstatic) {
+    std::cout << "\nStatic time evolution selected, solving steady-state problem...\n"
+              << std::endl;
     // TODO(@user): add work for time static problems here
   } else {
     Real elapsed_time = -1.;
@@ -425,6 +635,19 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
       Kokkos::Profiling::pushRegion("DRV:cycle_diag");
       if (global_variable::my_rank == 0) {OutputCycleDiagnostics(pmesh);}
       Kokkos::Profiling::popRegion();
+
+      if (wdflag) {WatchDog(0);}
+
+      if (sts.enabled) {
+        BeginSTSSweep(pmesh, STSSweep::pre);
+        for (int sts_stage=1; sts_stage<=sts.nstages; ++sts_stage) {
+          SetSTSStage(sts_stage);
+          ExecuteTaskList(pmesh, "before_parabolic_stagen", sts_stage);
+          ExecuteTaskList(pmesh, "parabolic_stagen", sts_stage);
+          ExecuteTaskList(pmesh, "after_parabolic_stagen", sts_stage);
+        }
+        EndSTSSweep();
+      }
 
       // Problem work may change density (e.g. Li2018 mass normalization).
       // Apply it before gravity samples the source or performs either kick.
@@ -449,7 +672,7 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
         Kokkos::Profiling::popRegion();
         // the shear-phase host assembly for the closing solve overlaps the step
         pgrav->PrefetchPhase(pmesh->time + pmesh->dt);
-        pgrav->BeginEnergyStep();   // energy_source = flux / diag; else no-op
+        pgrav->BeginEnergyStep();   // test_energy_source = flux / diag; else no-op
         Kokkos::Profiling::pushRegion("DRV:SG_Kick_open");
         pgrav->KickMatter(0.5*pmesh->dt);
         Kokkos::Profiling::popRegion();
@@ -474,6 +697,10 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
       // time-integrator tasks for each stage of integrator
       for (int stage=1; stage<=(nexp_stages); ++stage) {
         ExecuteTaskList(pmesh, "before_stagen", stage);
+        // solve gravity at each RK stage so the potential is consistent
+        // with the current density (required for 2nd-order accuracy)
+        if (pmesh->pmb_pack->pmggrav != nullptr)
+            {pmesh->pmb_pack->pmggrav->pmgd->Solve(this, stage);}
         ExecuteTaskList(pmesh, "stagen", stage);
         ExecuteTaskList(pmesh, "after_stagen", stage);
         // S <- gam0 S + beta dt F: the identity on a skipped stage (no fluxes computed)
@@ -521,7 +748,23 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
         Kokkos::Profiling::pushRegion("DRV:SG_Kick_close");
         pgrav->KickMatter(0.5*pmesh->dt);
         Kokkos::Profiling::popRegion();
-        pgrav->EndEnergyStep();     // energy_source = flux / diag; else no-op
+        pgrav->EndEnergyStep();     // test_energy_source = flux / diag; else no-op
+      }
+
+      // Diffusion coefficients may depend on the post-RK state. Refresh the global
+      // stability bound before choosing the second Strang-split half-sweep.
+      if (pmesh->sts_integrator != parabolic::STSIntegrator::none) {
+        pmesh->RefreshSTSParabolicTimeStep();
+        BeginSTSSweep(pmesh, STSSweep::post);
+        if (sts.enabled) {
+          for (int sts_stage=1; sts_stage<=sts.nstages; ++sts_stage) {
+            SetSTSStage(sts_stage);
+            ExecuteTaskList(pmesh, "before_parabolic_stagen", sts_stage);
+            ExecuteTaskList(pmesh, "parabolic_stagen", sts_stage);
+            ExecuteTaskList(pmesh, "after_parabolic_stagen", sts_stage);
+          }
+          EndSTSSweep();
+        }
       }
 
       // Work outside of TaskLists:
@@ -565,8 +808,7 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
 
         if (((out->out_params.dt > 0.0) && ((time_32 >= next_32) && (time_32<tlim_32))) ||
             ((dcycle_ > 0) && ((pmesh->ncycle)%(dcycle_) == 0)) ) {
-          out->LoadOutputData(pmesh);
-          out->WriteOutputFile(pmesh, pin);
+          MakeOutput(out, pmesh, pin);
         }
       }
 
@@ -589,6 +831,7 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
       Kokkos::Profiling::pushRegion("DRV:MeshNewTimeStep");
       pmesh->NewTimeStep(tlim);
       Kokkos::Profiling::popRegion();
+      RefreshSTSCycleState(pmesh);
 
       // Update wall clock time if needed.
       if (wall_time > 0.) {
@@ -613,11 +856,21 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
 //!  and printing diagnostic messages
 
 void Driver::Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
+  // the multigrid potential for the final mesh (the last cycle may have regridded after
+  // its last solve), when the final outputs or the problem's final function read it
+  bool final_func_ok = true;
+  if (pmesh->pmb_pack->pmggrav != nullptr) {
+    bool need = pmesh->pmb_pack->pmggrav->final_func_reads_phi;
+    for (auto &out : pout->pout_list) need = need || out->needs_mg_phi;
+    if (need) EnsureMGPotential(this, pmesh);
+    // the final function must not read a potential whose solve failed (same on all ranks)
+    final_func_ok = !(pmesh->pmb_pack->pmggrav->final_func_reads_phi &&
+                      !MGPotentialCurrent(pmesh));
+  }
   // cycle through output Types and load data / write files
   //  This design allows for asynchronous outputs to implemented in the future.
   for (auto &out : pout->pout_list) {
-    out->LoadOutputData(pmesh);
-    out->WriteOutputFile(pmesh, pin);
+    MakeOutput(out, pmesh, pin);
   }
   // the PC2 stiffness records kept on the device (stiff_thresh <= 0) for the end-of-run
   // DUST_STIFFNESS summary (collective)
@@ -625,7 +878,12 @@ void Driver::Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
 
   // call any problem specific functions to do work after main loop
   if (pmesh->pgen->pgen_final_func != nullptr) {
-    (pmesh->pgen->pgen_final_func)(pin, pmesh);
+    if (final_func_ok) {
+      (pmesh->pgen->pgen_final_func)(pin, pmesh);
+    } else if (global_variable::my_rank == 0) {
+      std::cout << "### WARNING: the problem's final function is not called: it reads "
+                << "the multigrid potential, whose last solve failed" << std::endl;
+    }
   }
 
   float exe_time = run_time_.seconds();
@@ -757,8 +1015,8 @@ void Driver::InitBoundaryValuesAndPrimitives(Mesh *pm) {
     (void) pz4c->ClearRecv(this, -1);
     (void) pz4c->RecvU(this, 0);
     (void) pz4c->Z4cBoundaryRHS(this, 0);
-    (void) pz4c->ApplyPhysicalBCs(this, 0);
-    (void) pz4c->Prolongate(this, 0);
+    (void) pz4c->Prolongate(this, 0); // coarse grid BCs and prolongation
+    (void) pz4c->ApplyPhysicalBCs(this, 0); // fine grid BCs
   }
 
   // Initialize HYDRO: ghost zones and primitive variables (everywhere)
@@ -776,8 +1034,8 @@ void Driver::InitBoundaryValuesAndPrimitives(Mesh *pm) {
     (void) phydro->ClearSend(this, -4); // stage = -4 only clear SendU_Shr
     (void) phydro->ClearRecv(this, -4); // stage = -4 only clear RecvU_Shr
     (void) phydro->RecvU_Shr(this, 0);
-    (void) phydro->ApplyPhysicalBCs(this, 0);
-    (void) phydro->Prolongate(this, 0);
+    (void) phydro->Prolongate(this, 0); // coarse grid BCs and prolongation
+    (void) phydro->ApplyPhysicalBCs(this, 0); // fine grid BCs
     (void) phydro->ConToPrim(this, 0);
   }
 
@@ -801,8 +1059,8 @@ void Driver::InitBoundaryValuesAndPrimitives(Mesh *pm) {
     (void) pmhd->ClearRecv(this, -4); // stage = -4 only clear RecvU_Shr, SendB_Shr
     (void) pmhd->RecvU_Shr(this, 0);
     (void) pmhd->RecvB_Shr(this, 0);
-    (void) pmhd->ApplyPhysicalBCs(this, 0);
-    (void) pmhd->Prolongate(this, 0);
+    (void) pmhd->Prolongate(this, 0); // coarse grid BCs and prolongation
+    (void) pmhd->ApplyPhysicalBCs(this, 0); // fine grid BCs
     if (pdyngr == nullptr) {
       (void) pmhd->ConToPrim(this, 0);
     } else {
@@ -823,8 +1081,8 @@ void Driver::InitBoundaryValuesAndPrimitives(Mesh *pm) {
     (void) prad->ClearSend(this, -1);
     (void) prad->ClearRecv(this, -1);
     (void) prad->RecvI(this, 0);
-    (void) prad->ApplyPhysicalBCs(this, 0);
-    (void) prad->Prolongate(this, 0);
+    (void) prad->Prolongate(this, 0); // coarse grid BCs and prolongation
+    (void) prad->ApplyPhysicalBCs(this, 0); // fine grid BCs
   }
 
   return;

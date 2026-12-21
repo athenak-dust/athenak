@@ -93,17 +93,6 @@
 namespace dust {
 
 namespace {
-// retired-compat: the records of retired options that older files carry (the hybrid
-// coupling's state hybrid_i = int32[2], hybrid_r = Real[3], hybrid_n = uint64[2]; the
-// kinetic-energy sums coarsen_dk = Real[2] of the tent pass and the host merge): their size in
-// those files, 0 for any other name.  The reader checks the size as before and drops the record.
-std::size_t RetiredRestartRecord(const std::string &name) {
-  if (name == "hybrid_i") return 2*sizeof(std::int32_t);
-  if (name == "hybrid_r") return 3*sizeof(Real);
-  if (name == "hybrid_n") return 2*sizeof(std::uint64_t);
-  if (name == "coarsen_dk") return 2*sizeof(Real);
-  return 0;
-}
 const char kMagic[9] = "AKPRST01";
 constexpr std::int32_t kVersion = 2;   // 64-bit tags (version 1: int32 tags)
 constexpr std::size_t kHeadBytes = 8 + 6*sizeof(std::int32_t) + sizeof(std::uint64_t);
@@ -203,7 +192,7 @@ void DustGasDrag::PackRestartState(std::vector<char> &b) const {
   const std::uint64_t sp[4] = {cloud_split_event, cloud_split_count, cloud_merge_count,
                                cloud_lobe_split_count};
   PutRecord(b, "split", sp, sizeof(sp));
-  const std::uint64_t co[4] = {cloud_coarsen_events, cloud_coarsen_in, cloud_coarsen_reject,  // retired-compat
+  const std::uint64_t co[4] = {cloud_coarsen_events, cloud_coarsen_in, cloud_coarsen_reject,
                                cloud_far_release};
   PutRecord(b, "coarsen_n", co, sizeof(co));
   const std::int32_t am = amr_regrids;
@@ -264,8 +253,17 @@ void DustGasDrag::UnpackRestartState(const char *p, std::size_t nbytes, const bo
       cloud_tag_floor = v[2];
     } else if (name == "species_table") {   // the species may not change
       species_record_found = true;
-      const std::string diff = CompareSpeciesRecords(std::string(d, static_cast<std::size_t>(n)),
-                                                     species_record);
+      const std::string rec(d, static_cast<std::size_t>(n));
+      const std::string diff = CompareSpeciesRecords(rec, species_record);
+      if (diff.empty() && LegacySpeciesRecord(rec) && global_variable::my_rank == 0 &&
+          !species_legacy_noted) {
+        species_legacy_noted = true;
+        std::cout << "# NOTE (dust restart): the restart file was written with the legacy species "
+                  << "keys; its record holds the stopping times only, which agree.  The "
+                  << "abundances, ppc and H_p of the input are not checked against the file (the "
+                  << "particles come from the file; a problem generator may still read them, e.g. "
+                  << "for the reference values of its diagnostics)" << std::endl;
+      }
       if (!diff.empty()) {
         if (global_variable::my_rank == 0) {
           std::cout << "### FATAL ERROR in " << __FILE__ << std::endl
@@ -344,10 +342,8 @@ void DustGasDrag::UnpackRestartState(const char *p, std::size_t nbytes, const bo
       if (own_section) {rst_ord_tag_p = d; rst_ord_tag_bytes = static_cast<std::size_t>(n);}
     } else if (name == "coarsen_n") {
       std::uint64_t v[4]; want(sizeof(v)); std::memcpy(v, d, sizeof(v));
-      cloud_coarsen_events = v[0]; cloud_coarsen_in = v[1]; cloud_coarsen_reject = v[2];  // retired-compat
+      cloud_coarsen_events = v[0]; cloud_coarsen_in = v[1]; cloud_coarsen_reject = v[2];
       cloud_far_release = v[3];
-    } else if (const std::size_t rsize = RetiredRestartRecord(name)) {   // retired-compat
-      want(rsize);   // (as the code before the retirement, then dropped)
     } else if (name == "amr_regrids") {
       std::int32_t v; want(sizeof(v)); std::memcpy(&v, d, sizeof(v)); amr_regrids = v;
     } else if (name == "regrid_evt") {
@@ -404,10 +400,7 @@ void PackParticleRestart(MeshBlockPack *pmbp, std::vector<char> &buf) {
   if (pmbp->pdust != nullptr) {
     auto *pd = pmbp->pdust;
     pd->PackRestartState(state);   // the required records
-    std::size_t limit = kDustStateMaxBytes;
-    if (pd->test_cloud_ord_budget >= 0) {
-      limit = std::min<std::size_t>(limit, static_cast<std::size_t>(pd->test_cloud_ord_budget));
-    }
+    const std::size_t limit = kDustStateMaxBytes;
     if (state.size() > kDustStateMaxBytes) {
       Broken("the dust records of rank " + std::to_string(global_variable::my_rank) + " (" +
              std::to_string(state.size()) + " bytes) exceed the int32 length of the dust state");

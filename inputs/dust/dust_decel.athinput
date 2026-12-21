@@ -9,7 +9,7 @@
 #   hydro:    cfl*dx/(cs+|v|) = 0.45*5/2   = 1.125
 #   particle: dt_cfl*dx/|v|   = 0.9*5/1    = 4.5
 # Accuracy scan:  override time/dtmax = h (h <= 1), tlim = 1.
-# Stiff test:     override time/dtmax = 1, time/tlim = 10, dust/taus_1 = 0.2 or 0.02.
+# Stiff test:     override time/dtmax = 1, time/tlim = 10, dust/tau_s_1 = 0.2 or 0.02.
 
 <comment>
 problem   = BS10 particle-gas deceleration test
@@ -65,15 +65,15 @@ rsolver     = roe         # irrelevant for uniform states (checked vs hlle/llf)
 <particles>
 particle_type = dust      # dust particles
 pusher        = imex_dust # pushed by the DustGasDrag module inside the IMEX stages
-ppc           = 1.0       # one particle per cell (lattice placement)
 
 <dust>
 nspecies      = 1         # number of dust species
-taus_1        = 2.0       # stopping time (0.2 / 0.02 for the stiff test)
-dust_to_gas   = 1.0       # overridden by <problem>/eps_1 below
+tau_s_1       = 2.0       # stopping time (0.2 / 0.02 for the stiff test)
+epsilon_1     = 1.0       # particle-to-gas mass ratio
+ppc_1         = 1         # one particle per cell (lattice placement)
 back_reaction = true      # dust drags gas (PMBR)
 deposit       = tsc       # particle-mesh deposit scheme
-gamma_switch  = false     # fixed gamma = 1+1/sqrt(2) (true tests the stiff switch)
+test_gamma_switch = false # fixed gamma = 1+1/sqrt(2) (hidden; true tests the stiff switch)
 stopping_time_mode = species_fixed # species_fixed, particle_static, or dynamic
 dt_cfl        = 0.9       # particle transport CFL number
 
@@ -83,8 +83,7 @@ user_hist = true          # per-species dust velocity sums in the history file
 rho0      = 1.0           # uniform gas density
 vgas0     = -1.0          # gas initial velocity (zero total momentum frame)
 vd_1      = 1.0           # particle initial velocity w0
-eps_1     = 1.0           # particle-to-gas mass ratio
 lattice   = true          # particles at cell centers (exact ODE reference)
 lat_nx1   = 0             # >0 with lattice=false: uniform particle lattice per block
-lat_nx2   = 1             #   (lat_nx1 x lat_nx2 x lat_nx3 nodes; allows e.g. ppc=1.5
-lat_nx3   = 1             #    with uniform spacing via 12 x 8 on an 8x8 block)
+lat_nx2   = 1             #   (lat_nx1 x lat_nx2 x lat_nx3 nodes = ppc_1 x cells of the
+lat_nx3   = 1             #    block, e.g. 16 x 8 on an 8x8 block with ppc_1 = 2)

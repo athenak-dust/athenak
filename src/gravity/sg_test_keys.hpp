@@ -18,8 +18,6 @@
 //!                       and the phase rows of the first phase update
 //!   test_lean_bits = <bit mask>  the memory options (self_gravity.cpp SgLeanBits; 0 = the former
 //!                                path), default (or < 0): chosen automatically
-//!   test_device_mpi = true       the multigrid halo exchange hands device buffers to MPI (needs
-//!                                a GPU-aware MPI; experimental)
 //!   test_spmv_rows = <n>         row-team SpMV for operators with >= n nonzeros per row on
 //!                                average (0: off), default (or < 0) 40 on GPU backends, 0 on
 //!                                host ones
@@ -35,7 +33,6 @@ namespace gravity {
 struct SgTestKeys {
   bool template_check = false, mem_stats = false, level_stats = false;
   int lean = -1;                  // -1: automatic
-  bool device_mpi = false;
   int spmv_rows = -1;             // -1: the backend default
   bool project_fuse = false, project_fuse_probe_test = false;
   bool halo_alltoallv = false;

@@ -13,6 +13,8 @@
 //! At the end of the run a double-precision dump <basename>.final.swv is written (single
 //! rank): header "simple_wave v1", line "time ncell", then ncell x {x, y, dx, dy, rho, M1,
 //! M2, M3}.
+//! <problem> keys: amp (required), rho0 (default 1), kx_mode (default 1), kz_mode (default 0),
+//! boost_v1, boost_v2 (default 0).
 
 #include <cmath>
 #include <cstdio>

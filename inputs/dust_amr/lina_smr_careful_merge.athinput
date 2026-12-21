@@ -7,8 +7,8 @@
 # 128^2 -0.059%), about 13,300 particles at the end.  The production refinable_mode = default
 # (G and R without the quiet gates) destroys this linear mode; use careful_merge or split_only
 # for quiet linear tests.  Most of the error above the coarse uniform grid comes from the gas
-# prolongation at the level interface (minmod slopes clip the small mode); the optional amplitude-
-# aware limiter <mesh_refinement>/prolong_amplitude_eps = 1e-3 brings it to about -0.23%.
+# prolongation at the level interface (minmod slopes clip the small mode); the amplitude-aware
+# limiter (hidden prototype <mesh_refinement>/test_prolong_amplitude_eps = 1e-3) brings it to -0.23%.
 # Runtime: t = 0 -> 2 pi is ~3.5e5 cycles, about 15 minutes on 4 CPU ranks.
 
 <job>
@@ -82,12 +82,12 @@ omega0 = 1.0
 <particles>
 particle_type = dust
 pusher = imex_dust
-ppc = 1.0                       # legacy sampling key (streaming_linear uses the legacy keys)
 
 <dust>
 nspecies = 1
-taus_1 = 0.1                    # legacy keys: streaming_linear reads taus_1 and <problem>/eps
-dust_to_gas = 3.0
+tau_s_1 = 0.1
+epsilon_1 = 3.0     # dust-to-gas ratio
+ppc_1 = 1           # particles per cell
 back_reaction = true
 deposit = tsc
 dt_cfl = 0.5
@@ -99,11 +99,10 @@ refinable_mode = careful_merge
 pgen_name = streaming_linear
 user_hist = true
 rho0 = 1.0
-etavk = 0.05
-eps = 3.0
-kx = 600.0
-kz = 600.0
-omega_re = 0.3480181522220716
+etavk = 0.05                    # eta*v_K (radial forcing a_x = 2*omega0*etavk)
+kx = 600.0                      # radial wavenumber of the mode
+kz = 600.0                      # vertical wavenumber of the mode
+omega_re = 0.3480181522220716   # real part of the mode frequency
 drhog_re = 2.2390973021942755e-11
 drhog_im = 2.120321162175151e-11
 dugx_re = -8.45681860586763e-09
@@ -119,6 +118,6 @@ dvpp_re = 6.528173354473428e-09
 dvpp_im = 3.202761793127405e-09
 dvpz_re = 8.197611012533743e-09
 dvpz_im = -1.1666497869340141e-09
-lattice_shift = -0.25
-lattice_shift_z = -0.125
+lattice_shift = -0.25           # shift of the quiet-start lattice along x, in root cells
+lattice_shift_z = -0.125        # the same along z
 seed_after_split = true         # seed the mode after the initial split (no t = 0 sawtooth)

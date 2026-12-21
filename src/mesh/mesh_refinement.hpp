@@ -53,10 +53,7 @@ class MeshRefinement {
   int ncyc_check_amr;        // # of cycles between checking mesh for ref/derefinement
   int refinement_interval;   // # of cycles between allowing successive ref/derefinement
   bool prolong_prims;        // flag to enable prolongation of primitive vars
-  // physical boundary values on the coarse arrays before the ghost
-  // prolongation (<mesh_refinement>/coarse_physical_bcs, default true; false = AthenaK before)
-  bool coarse_physical_bcs = true;
-  // <mesh_refinement>/prolong_amplitude_eps (diagnostic; default 0 = off):
+  // <mesh_refinement>/test_prolong_amplitude_eps (diagnostic; default 0 = off):
   // amplitude-aware central/MC blend for the hydro ghost-zone prolongation (static,
   // isothermal); switch counters, see ProlongCCAmplitudeAware
   Real prolong_amp_eps = 0.0;
@@ -65,6 +62,7 @@ class MeshRefinement {
 
   // following 2x Views are dimensioned [nmb_total]
   DualArray1D<int> refine_flag;    // refinement flag for each MeshBlock
+  DualArray1D<int> fc_amr_repair;  // marks MBs needing post-AMR FC interior repair
   HostArray1D<int> ncyc_since_ref; // # of cycles since MB last refined/derefined
 
   // following 4x arrays allocated with length [nranks] only with AMR
@@ -145,6 +143,7 @@ class MeshRefinement {
   void RefineCC(DualArray1D<int> &n2o, DvceArray5D<Real> &a, DvceArray5D<Real> &ca,
                 bool is_z4c=false);
   void RefineFC(DualArray1D<int> &n2o, DvceFaceFld4D<Real> &b, DvceFaceFld4D<Real> &cb);
+  void RepairAMRFC(DvceFaceFld4D<Real> &b);
 
   void RestrictCC(DvceArray5D<Real> &a, DvceArray5D<Real> &ca, bool is_z4c=false);
   void RestrictFC(DvceFaceFld4D<Real> &b, DvceFaceFld4D<Real> &cb);

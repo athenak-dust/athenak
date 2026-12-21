@@ -17,7 +17,8 @@ enum BoundaryFace {undef=-1, inner_x1, outer_x1, inner_x2, outer_x2, inner_x3, o
 
 // identifiers for boundary conditions
 enum class BoundaryFlag {undef=-1,block, reflect, inflow, outflow, diode, user, periodic,
-                         shear_periodic, vacuum};
+                         shear_periodic, vacuum, mg_zerograd, mg_zerofixed,
+                         mg_multipole};
 
 #include <algorithm>
 #include <cstdint>
@@ -208,9 +209,16 @@ class MeshBoundaryValues {
   static void HydroBCs(MeshBlockPack *pp, DualArray2D<Real> uin, DvceArray5D<Real> u0,
                        const bool coarse=false);
   static void BFieldBCs(MeshBlockPack *pp, DualArray2D<Real> bin, DvceFaceFld4D<Real> b0);
+  static void HydroBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> uin,
+                            DvceArray5D<Real> coarse_u0);
+  static void BFieldBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> bin,
+                              DvceFaceFld4D<Real> coarse_b0);
   static void RadiationBCs(MeshBlockPack *pp,DualArray2D<Real> iin,DvceArray5D<Real> i0);
-  static void Z4cBCs(MeshBlockPack *pp, DualArray2D<Real> uin, DvceArray5D<Real> u0,
-                     DvceArray5D<Real> coarse_u0);
+  static void RadiationBCsCoarse(MeshBlockPack *pp,DualArray2D<Real> iin,
+                                 DvceArray5D<Real> coarse_i0);
+  static void Z4cBCs(MeshBlockPack *pp, DualArray2D<Real> uin, DvceArray5D<Real> u0);
+  static void Z4cBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> uin,
+                           DvceArray5D<Real> coarse_u0);
 
  protected:
   // must use pointer to MBPack and not parent physics module since parent can be one of
@@ -452,20 +460,12 @@ struct {
   bool operator()(ParticleLocationData a, ParticleLocationData b)
     const { return a.prtcl_indx < b.prtcl_indx; }
 } SortByIndex;
-// Device sorts (Kokkos::sort) of send lists longer than kDeviceSortMin entries: by particle
-// index (the receive; unique keys, so the same list as the host sort) and by (destination
-// rank, particle index) (<particles>/send_sort_device)
+// Device sort (Kokkos::sort) of receive lists longer than kDeviceSortMin entries: by particle
+// index (unique keys, so the same list as the host sort)
 struct ParticleIndexLess {
   KOKKOS_INLINE_FUNCTION bool operator()(const ParticleLocationData &a,
                                          const ParticleLocationData &b) const {
     return a.prtcl_indx < b.prtcl_indx;
-  }
-};
-struct ParticleRankIndexLess {
-  KOKKOS_INLINE_FUNCTION bool operator()(const ParticleLocationData &a,
-                                         const ParticleLocationData &b) const {
-    return a.dest_rank < b.dest_rank ||
-           (a.dest_rank == b.dest_rank && a.prtcl_indx < b.prtcl_indx);
   }
 };
 constexpr int kDeviceSortMin = 65536;
@@ -515,13 +515,6 @@ class ParticlesBoundaryValues {
   // to x3_removed, mass set to 0, parked at rest in its block; DustGasDrag removes it at the start
   // of the next cycle)
   int x3bc_dust = 0;
-  // <particles>/send_sort_device (default false): long send lists (more than kDeviceSortMin
-  // particles, e.g. at a regrid) are ordered by (destination rank, particle index) on the device
-  // instead of by destination rank on the host.  The messages then hold the particles of a rank
-  // in index order, independent of the order in which the routing kernel listed them; the
-  // host sort leaves an order that depends on it, so the particle storage order on the
-  // receiving rank (and the summation order of later deposits) differs from the default.
-  bool send_sort_device = false;
   DualArray1D<Real> x3_removed;        // (mass, count) since the last removal
 
   // Data needed to count number of messages and particles to send between ranks

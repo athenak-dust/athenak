@@ -21,12 +21,12 @@
 //! reduction with deterministic end points.  The null vectors come from a Householder QR with
 //! column pivoting.  Device: new masses, compaction.
 //!
-//! By default (<dust>/cloud_resample_device = true) the pool is put in patch order and every
+//! By default (<dust>/test_cloud_resample_device = true) the pool is put in patch order and every
 //! patch is solved on the device (dust_resample_device.cpp, same algorithm; false keeps the host
 //! solves).
 //!
 //! Schedule: every cloud_resample_interval cycles (default), or with
-//! cloud_resample_schedule = time at the planned times t0 + k dt; see ResampleDue.
+//! cloud_resample_dt / cloud_resample_dt_omega at the planned times t0 + k dt; see ResampleDue.
 
 #include <algorithm>
 #include <array>
@@ -1350,7 +1350,7 @@ struct RKern<LeafTraversal3D> {
 //! patch holds more than cloud_resample_patch_split clouds, and the rows of every patch: leaf
 //! mass, momentum and feedback, the d center-of-mass rows and the six velocity second moments.
 //! Per dimension (RKern; traits of each instance): 2-D packs the gas gather field at the start
-//! (collective) and keeps the host solve (cloud_resample_device = false, the CPU default); 3-D packs it once the pool is
+//! (collective) and keeps the host solve (test_cloud_resample_device = false, the CPU default); 3-D packs it once the pool is
 //! known (collective decision), resamples in batches of block patches
 //! (cloud_resample_batch_pairs), splits a crowded patch into sub-patches (cloud_resample_patch_max),
 //! screens the rank (cloud_resample_rank_screen) and adds the cross-moment rows
@@ -1404,11 +1404,11 @@ int DustGasDrag::ResampleCloudsT(const LTT &lt_in, const bool local) {
     if (!any) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl;
       if constexpr (k3) {
-        std::cout << "cloud_resample needs the root cloud mass: set <dust>/cloud_resample_m0"
+        std::cout << "cloud_resample needs the root cloud mass: set <dust>/test_cloud_resample_m0"
                   << std::endl;
       } else {
         std::cout << "cloud_resample needs the root cloud mass: no species has a plain level-0 or "
-                  << "level-1 cloud; set <dust>/cloud_resample_m0" << std::endl;
+                  << "level-1 cloud; set <dust>/test_cloud_resample_m0" << std::endl;
       }
       std::exit(EXIT_FAILURE);
     }
@@ -1614,7 +1614,7 @@ int DustGasDrag::ResampleCloudsT(const LTT &lt_in, const bool local) {
                     << sx*rn << ", " << sy*rn << ", " << sz*rn << ")" << std::endl
                     << "  A patch is " << kblk_h[mb] << " x " << kblk_h[mb] << " x " << kblk_h[mb]
                     << " cells here and is not divided among the batches: a smaller "
-                    << "<dust>/cloud_resample_batch_pairs does not help." << std::endl
+                    << "<dust>/test_cloud_resample_batch_pairs does not help." << std::endl
                     << "  The pairs grow with the number of pool clouds in the patch and with their "
                     << "footprint on finer leaves.  One possible cause: a region that is already "
                     << "dense is refined abruptly (a restart that adds a refinement level or lowers "
@@ -1888,7 +1888,7 @@ int DustGasDrag::ResampleCloudsT(const LTT &lt_in, const bool local) {
         KOKKOS_LAMBDA(const int k) {pr(IPM, pid(sorder(k),1)) = mn(k);});
       }
     } else {
-      // 2-D: the patch solves on the host (cloud_resample_device = false, the CPU default) or on
+      // 2-D: the patch solves on the host (test_cloud_resample_device = false, the CPU default) or on
       // the device
       const int npd = RK::kNpd;
       const double lx = cloud_geometry.x1max - cloud_geometry.x1min;

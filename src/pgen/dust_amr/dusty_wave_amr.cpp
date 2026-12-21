@@ -16,6 +16,10 @@
 //! eigenmode (e_rhog, e_ux, e_rhod over their amplitudes, e_uperp, the non-1-D parts y_rhog,
 //! y_rhod, and the leaf mass error dmass).  <problem>/ba_* adds the 2-D diagnostic outputs of
 //! dust_snapshots.cpp.
+//!
+//! <problem> keys: wave_n (default 1), amp (default 1e-6), rho0 (gas density, default 1),
+//! dust_test (must be wave, the default), and the common placement and history keys of
+//! dust_setup.hpp.
 
 #include <complex>
 #include <iomanip>

@@ -473,9 +473,7 @@ TaskStatus DustGasDrag::GatherKickPMBR(Driver *pdrive, int stage) {
   auto &dmom_ = dmom;
 
   if (cloud_dim == 3) {
-    if (cloud_dc1_opcheck) CloudDcOpCheckBefore(pdrive, stage);
     CloudGatherImplicit3D(pdrive, stage);
-    if (cloud_dc1_opcheck) CloudDcOpCheckAfterKick(pdrive, stage);
     return TaskStatus::complete;
   }
   if (UsesRefinableClouds()) {
@@ -484,19 +482,14 @@ TaskStatus DustGasDrag::GatherKickPMBR(Driver *pdrive, int stage) {
     // The gather is the linear reconstruction of u* over the cloud, with the lobed weights and
     // point values of transition mode 2, as the PC2 midpoint gather does with its midpoint
     // velocity.  The impulse is deposited with the cloud's own weights.
-    // (test_cloud_dc1_opcheck, 2-D clouds: the operator on u* before the kick; it packs its own
-    // fields, so it comes before the kick's pack)
-    if (cloud_dc1_opcheck) CloudDcOpCheckBefore(pdrive, stage);
     PackGatherField(ustar);
     // (the kernel of both traversals, CloudGatherKickT in dust_imex3d.cpp; it sums
     // dmom to the owners)
     CloudGatherKickT(leaf_traversal, gpack, a_dt, 0.0, "dust_cloud_gather_kick");
-    if (cloud_dc1_opcheck) CloudDcOpCheckAfterKick(pdrive, stage);
     return TaskStatus::complete;
   }
 
   const Real sh = ImplicitShearShift(pdrive, stage);   // gas in its t^n frame
-  if (point_dc_opcheck) CloudDcOpCheckBefore(pdrive, stage);   // (test_point_dc_opcheck)
   par_for("dust_gather",DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
     int m = pi(PGID,p) - gids;
     int ip, jp, kp;
@@ -562,7 +555,6 @@ TaskStatus DustGasDrag::GatherKickPMBR(Driver *pdrive, int stage) {
       }
     }
   });
-  if (point_dc_opcheck) CloudDcOpCheckAfterKick(pdrive, stage);
 
   return TaskStatus::complete;
 }
@@ -610,7 +602,6 @@ TaskStatus DustGasDrag::ApplyPMBR(Driver *pdrive, int stage) {
   auto &u0 = pmy_pack->phydro->u0;
   auto &dmom_ = dmom;
   Real inv_adt = 1.0/((pdrive->a_impl)*(pmy_pack->pmesh->dt));
-  if (cloud_dc1_opcheck || point_dc_opcheck) CloudDcOpCheckDmom(pdrive, stage);   // (dc1 checks)
   if (cloud_dim == 3 && imex_consistent_gas) {   // consistent gas / dust split of the residual
     CloudImplicitConsistency3D(pdrive, stage);
     return TaskStatus::complete;

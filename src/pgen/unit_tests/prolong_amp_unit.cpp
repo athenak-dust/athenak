@@ -13,6 +13,8 @@
 //! case with momenta, and NRAND random strong 3-D stencils (rho in [1e-3, 10], u in [-5, 5]),
 //! for which the number of negative children of plain MC and plain central slopes is also
 //! reported.  Prints "PROLONG_AMP_UNIT ..." lines; run with nlim = 0.
+//! <problem> keys: nrand (number of random stencils, default 100000), eps (the blend
+//! threshold eps of ProlongCCAmplitudeAware, default 1e-3).
 
 #include <cmath>
 #include <iostream>

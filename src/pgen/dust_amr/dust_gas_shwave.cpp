@@ -9,7 +9,7 @@
 //! 39) sec. 4.1, Figs. 5-8.
 //!
 //! Physics: isothermal gas of density rho0 and dust of density rho_p0 = eps_1 rho0
-//! (stopping time taus_1) in a 3-D shearing box, back reaction on, no radial pressure
+//! (stopping time tau_s_1) in a 3-D shearing box, back reaction on, no radial pressure
 //! gradient.  A wave Re[f_hat exp(i (kx(t) x + ky y))] with kx(t) = kx0 + q Omega ky t
 //! (uniform in z) obeys, to linear order (Yang & Johansen eqs. 45a-f with a general q),
 //!   d rho_g/dt = -rho0 i (kx ux + ky uy),
@@ -44,6 +44,10 @@
 //! rho_hat_p is still zero (t = 0) it is the crest that the initial velocities will make,
 //! arg(-i k.(v_hat or u_hat)).  With ky = 1 there is one crest per period in y: the
 //! stripes of a map are one crest line wrapping through the periodic y boundary.
+//!
+//! <problem> defaults: rho0 1, ysw_nx -1, ysw_ny 1, ysw_uy 1e-3, ysw_rhog = ysw_ux = ysw_rhop =
+//! ysw_vx = ysw_vy = 0, ysw_dt 0.02, ysw_dt0 0 (off), ysw_crest_refine false; etavk must be 0.
+//! Also the common placement and history keys of dust_setup.hpp.
 
 #include <algorithm>
 #include <array>
@@ -331,7 +335,7 @@ void ProblemGenerator::DustGasShwave(ParameterInput *pin, const bool restart) {
   ysw.lin = ysw.amp0;
   ysw.lin_t = 0.0;
   if (ysw.ky == 0.0 || !(ysw.dt > 0.0) || !(ysw.ts > 0.0)) {
-    Fatal("invalid ysw_* or taus_1");
+    Fatal("invalid ysw_* or tau_s_1");
   }
   user_work_in_loop_func = Work;
   user_work_keeps_particles = true;   // Observe only reads the particles

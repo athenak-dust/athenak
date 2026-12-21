@@ -15,6 +15,8 @@
 //! stage approximates t_n + dt, so t_bc = time + dt (time is advanced only after the last
 //! stage); the initial fill (dt not yet set) uses t_bc = time.  Other integrators have
 //! different stage times and are rejected.
+//! <problem> keys: mach, theta_deg (theta in degrees) and front0 (x0) required, rho1
+//! (default 1).
 
 #include <cmath>
 #include <iostream>

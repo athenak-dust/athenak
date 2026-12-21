@@ -133,6 +133,7 @@ TaskStatus ShearingBoxCC::PackAndSend(DvceArray5D<Real> &a, ReconstructionMethod
           break;
         case ReconstructionMethod::ppm4:
         case ReconstructionMethod::ppmx:
+        case ReconstructionMethod::teno:
         case ReconstructionMethod::wenoz:
           PPMX_RemapFlx(member, js, (je+1), eps, a_, flx);
           break;

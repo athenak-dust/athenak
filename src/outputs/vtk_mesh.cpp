@@ -179,9 +179,15 @@ void MeshVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     size_t header_size = msg.str().size();
 
     // allocate 1D buffer used to convert and output entire 3D data
-    int nx1 = outmbs[0].oie - outmbs[0].ois + 1;
-    int nx2 = outmbs[0].oje - outmbs[0].ojs + 1;
-    int nx3 = outmbs[0].oke - outmbs[0].oks + 1;
+    // (cells per MeshBlock; also on a rank without output MeshBlocks, e.g. off a slice)
+    int nx1 = (out_params.slice1)? 1 : indcs.nx1;
+    int nx2 = (out_params.slice2)? 1 : indcs.nx2;
+    int nx3 = (out_params.slice3)? 1 : indcs.nx3;
+    if (nout_mbs > 0) {
+      nx1 = outmbs[0].oie - outmbs[0].ois + 1;
+      nx2 = outmbs[0].oje - outmbs[0].ojs + 1;
+      nx3 = outmbs[0].oke - outmbs[0].oks + 1;
+    }
     char *data = new char[static_cast<size_t>(nx1)*nx2*nx3*esz];
     MPI_Datatype mpi_etype = vtk_dbl ? MPI_DOUBLE : MPI_FLOAT;
 
@@ -216,8 +222,8 @@ void MeshVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
 
       // Loop over max number of MeshBlocks to be written on any rank
       // This guarantees collective MPI functions are called by all ranks
-      MPI_Datatype mygrid;
       for (int m=0; m<noutmbs_max; ++m) {
+        MPI_Datatype mygrid = MPI_DATATYPE_NULL;
         // if there is a MB to be written, set location in 3D grid of MBs in output file.
         if (m < nout_mbs) {
           LogicalLocation lloc = pm->lloc_eachmb[outmbs[m].mb_gid];
@@ -230,7 +236,7 @@ void MeshVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
           for (int k=0; k<nx3; ++k) {
             for (int j=0; j<nx2; ++j) {
               for (int i=0; i<nx1; ++i) {
-                int indx = i + j*indcs.nx1 + k*indcs.nx1*indcs.nx2;
+                int indx = i + j*nx1 + k*nx1*nx2;
                 put(data, indx, outarray(n,m,k,j,i));
               }
             }
@@ -253,8 +259,10 @@ void MeshVTKOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
         } else if (m < nout_mbs) {
           MPI_File_write(fh, &(data[0]), 1, block, MPI_STATUS_IGNORE);
         }
+        if (mygrid != MPI_DATATYPE_NULL) {
+          MPI_Type_free(&mygrid);
+        }
       }  // end loop over MeshBlocks
-      MPI_Type_free(&mygrid);
 
       // reset view to stream of bytes in preparation for adding next data header
       header_size += static_cast<size_t>(nout1)*nout2*nout3*esz;

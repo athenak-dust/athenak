@@ -633,6 +633,7 @@ void ShearingBoxCC::PullRemap(DvceArray5D<Real> &a, const bool coarse, const int
         break;
       case ReconstructionMethod::ppm4:
       case ReconstructionMethod::ppmx:
+      case ReconstructionMethod::teno:
       case ReconstructionMethod::wenoz:
         PPMX_RemapFlx(member, 3, nrow+3, eps, a_, ust);
         break;

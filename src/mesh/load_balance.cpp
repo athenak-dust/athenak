@@ -7,6 +7,7 @@
 //! \brief Contains various Mesh and MeshRefinement functions associated with
 //! load balancing when MPI is used, both for uniform grids and with SMR/AMR.
 
+#include <cstdint>
 #include <iostream>
 #include <limits> // numeric_limits<>
 #include <algorithm> // max
@@ -23,6 +24,39 @@
 
 #if MPI_PARALLEL_ENABLED
 #include <mpi.h>
+#endif
+
+#if MPI_PARALLEL_ENABLED
+namespace {
+// Counts and offset of AMR buffer idx of a list (a x b x c cells, ncc cell-centered and
+// nfc face-centered variables), in 64 bits: the buffers are preallocated with at most
+// INT_MAX values (MeshRefinement constructor), and the offsets, counts and MPI counts are
+// int.  Stop if the buffer would end beyond the preallocated length; only then are the
+// values stored as int.
+void SetAMRBufferCounts(DualArray1D<AMRBufferData> &buf, const int idx, const int a,
+                        const int b, const int c, const int ncc, const int nfc,
+                        const std::size_t length, const char *which) {
+  const std::int64_t cc = static_cast<std::int64_t>(a)*b*c;
+  const std::int64_t fc = 3*cc + static_cast<std::int64_t>(b)*c +
+                          static_cast<std::int64_t>(a)*c + static_cast<std::int64_t>(a)*b;
+  const std::int64_t cnt = ncc*cc + nfc*fc;
+  const std::int64_t off = (idx == 0) ? 0 :
+      static_cast<std::int64_t>(buf.h_view(idx-1).offset) + buf.h_view(idx-1).cnt;
+  if (off + cnt > static_cast<std::int64_t>(length)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "the AMR " << which << " data of this regrid exceed the preallocated "
+              << "buffer of " << length << " values on rank " << global_variable::my_rank
+              << " (buffer " << idx << " would end at " << off + cnt << ")" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  constexpr std::int64_t kmax = std::numeric_limits<int>::max();
+  // (cntcc <= cnt for ncc > 0 and cntfc <= cnt for nfc > 0; otherwise they are unused)
+  buf.h_view(idx).cntcc = static_cast<int>(std::min(cc, kmax));
+  buf.h_view(idx).cntfc = static_cast<int>(std::min(fc, kmax));
+  buf.h_view(idx).cnt = static_cast<int>(cnt);
+  buf.h_view(idx).offset = static_cast<int>(off);
+}
+}  // namespace
 #endif
 
 //----------------------------------------------------------------------------------------
@@ -254,19 +288,10 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
           recvbuf.h_view(rb_idx).bje = cje + ox2*cnx2;
           recvbuf.h_view(rb_idx).bks = cks + ox3*cnx3;
           recvbuf.h_view(rb_idx).bke = cke + ox3*cnx3;
-          recvbuf.h_view(rb_idx).cntcc = cnx1*cnx2*cnx3;
-          recvbuf.h_view(rb_idx).cntfc = 3*cnx1*cnx2*cnx3 + cnx2*cnx3 +
-                                          cnx1*cnx3 + cnx1*cnx2;
-          recvbuf.h_view(rb_idx).cnt   = ncc_tosend*(recvbuf.h_view(rb_idx).cntcc) +
-                                         nfc_tosend*(recvbuf.h_view(rb_idx).cntfc);
           recvbuf.h_view(rb_idx).lid   = newm - nmbs;
           recvbuf.h_view(rb_idx).use_coarse = false;
-          if (rb_idx > 0) {
-            recvbuf.h_view(rb_idx).offset = recvbuf.h_view((rb_idx-1)).offset +
-                                             recvbuf.h_view((rb_idx-1)).cnt;
-          } else {
-            recvbuf.h_view(rb_idx).offset = 0;
-          }
+          SetAMRBufferCounts(recvbuf, rb_idx, cnx1, cnx2, cnx3, ncc_tosend, nfc_tosend,
+                             recv_data.extent(0), "receive");
           rb_idx++;
         }
       }
@@ -278,18 +303,10 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
         recvbuf.h_view(rb_idx).bje = je;
         recvbuf.h_view(rb_idx).bks = ks;
         recvbuf.h_view(rb_idx).bke = ke;
-        recvbuf.h_view(rb_idx).cntcc = nx1*nx2*nx3;
-        recvbuf.h_view(rb_idx).cntfc = 3*nx1*nx2*nx3 + nx2*nx3 + nx1*nx3 + nx1*nx2;
-        recvbuf.h_view(rb_idx).cnt = ncc_tosend*(recvbuf.h_view(rb_idx).cntcc) +
-                                     nfc_tosend*(recvbuf.h_view(rb_idx).cntfc);
         recvbuf.h_view(rb_idx).lid = newm - nmbs;
         recvbuf.h_view(rb_idx).use_coarse = false;
-        if (rb_idx > 0) {
-          recvbuf.h_view(rb_idx).offset = recvbuf.h_view((rb_idx-1)).offset +
-                                          recvbuf.h_view((rb_idx-1)).cnt;
-        } else {
-          recvbuf.h_view(rb_idx).offset = 0;
-        }
+        SetAMRBufferCounts(recvbuf, rb_idx, nx1, nx2, nx3, ncc_tosend, nfc_tosend,
+                           recv_data.extent(0), "receive");
         rb_idx++;
       }
     } else {                                        // old MB was refined
@@ -302,19 +319,10 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
         recvbuf.h_view(rb_idx).bje = ju;
         recvbuf.h_view(rb_idx).bks = kl;
         recvbuf.h_view(rb_idx).bke = ku;
-        recvbuf.h_view(rb_idx).cntcc = (iu-il+1)*(ju-jl+1)*(ku-kl+1);
-        recvbuf.h_view(rb_idx).cntfc = (iu-il+2)*(ju-jl+1)*(ku-kl+1) +
-             (iu-il+1)*(ju-jl+2)*(ku-kl+1) + (iu-il+1)*(ju-jl+1)*(ku-kl+2);
-        recvbuf.h_view(rb_idx).cnt = ncc_tosend*(recvbuf.h_view(rb_idx).cntcc) +
-                                     nfc_tosend*(recvbuf.h_view(rb_idx).cntfc);
         recvbuf.h_view(rb_idx).lid = newm - nmbs;
         recvbuf.h_view(rb_idx).use_coarse = true;
-        if (rb_idx > 0) {
-          recvbuf.h_view(rb_idx).offset = recvbuf.h_view((rb_idx-1)).offset +
-                                          recvbuf.h_view((rb_idx-1)).cnt;
-        } else {
-          recvbuf.h_view(rb_idx).offset = 0;
-        }
+        SetAMRBufferCounts(recvbuf, rb_idx, iu-il+1, ju-jl+1, ku-kl+1, ncc_tosend,
+                           nfc_tosend, recv_data.extent(0), "receive");
         rb_idx++;
       }
     }
@@ -506,19 +514,10 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
           sendbuf.h_view(sb_idx).bje = ju + ox2*cnx2;
           sendbuf.h_view(sb_idx).bks = kl + ox3*cnx3;
           sendbuf.h_view(sb_idx).bke = ku + ox3*cnx3;
-          sendbuf.h_view(sb_idx).cntcc = (iu-il+1)*(ju-jl+1)*(ku-kl+1);
-          sendbuf.h_view(sb_idx).cntfc = (iu-il+2)*(ju-jl+1)*(ku-kl+1) +
-               (iu-il+1)*(ju-jl+2)*(ku-kl+1) + (iu-il+1)*(ju-jl+1)*(ku-kl+2);
-          sendbuf.h_view(sb_idx).cnt   = ncc_tosend*(sendbuf.h_view(sb_idx).cntcc) +
-                                         nfc_tosend*(sendbuf.h_view(sb_idx).cntfc);
           sendbuf.h_view(sb_idx).lid   = oldm - ombs;
           sendbuf.h_view(sb_idx).use_coarse = false;
-          if (sb_idx > 0) {
-            sendbuf.h_view(sb_idx).offset = sendbuf.h_view((sb_idx-1)).offset +
-                                            sendbuf.h_view((sb_idx-1)).cnt;
-          } else {
-            sendbuf.h_view(sb_idx).offset = 0;
-          }
+          SetAMRBufferCounts(sendbuf, sb_idx, iu-il+1, ju-jl+1, ku-kl+1, ncc_tosend,
+                             nfc_tosend, send_data.extent(0), "send");
           sb_idx++;
         }
       }
@@ -531,18 +530,10 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
           sendbuf.h_view(sb_idx).bje = je;
           sendbuf.h_view(sb_idx).bks = ks;
           sendbuf.h_view(sb_idx).bke = ke;
-          sendbuf.h_view(sb_idx).cntcc = nx1*nx2*nx3;
-          sendbuf.h_view(sb_idx).cntfc = 3*nx1*nx2*nx3 + nx2*nx3 + nx1*nx3 + nx1*nx2;
-          sendbuf.h_view(sb_idx).cnt = ncc_tosend*(sendbuf.h_view(sb_idx).cntcc) +
-                                       nfc_tosend*(sendbuf.h_view(sb_idx).cntfc);
           sendbuf.h_view(sb_idx).lid = oldm - ombs;
           sendbuf.h_view(sb_idx).use_coarse = false;
-          if (sb_idx > 0) {
-            sendbuf.h_view(sb_idx).offset = sendbuf.h_view((sb_idx-1)).offset +
-                                            sendbuf.h_view((sb_idx-1)).cnt;
-          } else {
-            sendbuf.h_view(sb_idx).offset = 0;
-          }
+          SetAMRBufferCounts(sendbuf, sb_idx, nx1, nx2, nx3, ncc_tosend, nfc_tosend,
+                             send_data.extent(0), "send");
           sb_idx++;
         }
       } else {                                // old MB was de-refined
@@ -555,19 +546,10 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
           sendbuf.h_view(sb_idx).bje = cje;
           sendbuf.h_view(sb_idx).bks = cks;
           sendbuf.h_view(sb_idx).bke = cke;
-          sendbuf.h_view(sb_idx).cntcc = cnx1*cnx2*cnx3;
-          sendbuf.h_view(sb_idx).cntfc = 3*cnx1*cnx2*cnx3 + cnx2*cnx3 + cnx1*cnx3
-                                          + cnx1*cnx2;
           sendbuf.h_view(sb_idx).use_coarse = true;
-          sendbuf.h_view(sb_idx).cnt = ncc_tosend*(sendbuf.h_view(sb_idx).cntcc) +
-                                       nfc_tosend*(sendbuf.h_view(sb_idx).cntfc);
           sendbuf.h_view(sb_idx).lid = oldm - ombs;
-          if (sb_idx > 0) {
-            sendbuf.h_view(sb_idx).offset = sendbuf.h_view((sb_idx-1)).offset +
-                                            sendbuf.h_view((sb_idx-1)).cnt;
-          } else {
-            sendbuf.h_view(sb_idx).offset = 0;
-          }
+          SetAMRBufferCounts(sendbuf, sb_idx, cnx1, cnx2, cnx3, ncc_tosend, nfc_tosend,
+                             send_data.extent(0), "send");
           sb_idx++;
         }
       }

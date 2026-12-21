@@ -8,7 +8,7 @@
 //! own gravity only, the analytic check before the bound-clump validation.
 //!
 //! Physics: <gravity>/source = dust, kick = dust (the gas neither feels nor makes gravity); no
-//! drag (back_reaction = false and taus_1 >> t_ff); no shear.  The gas stays uniform at rest.
+//! drag (back_reaction = false and tau_s_1 >> t_ff); no shear.  The gas stays uniform at rest.
 //! (With drag on, the same set-up is a dust-gas collapse without an analytic solution.)
 //! The gravity solver is periodic: it removes the mean source rhobar = M/V_box, so a uniform
 //! sphere stays uniform and every shell collapses homologously, r(t) = f(t) r(0), with
@@ -36,6 +36,12 @@
 //! the resampling cap (cloud_resample_m0, cloud_merge_mroot) is set so that a cloud holds
 //! ff_mfrac of its level's nominal mass m0 / 8^L.  With any of these keys the diagnostics add
 //! "J", the angular momentum of all clouds about their center of mass.
+//!
+//! <problem> keys and defaults: ff_radius 0.25; ff_rho (rho_s) 3 pi^2/(8 four_pi_G), i.e.
+//! t_ff = 1 without the mean; ff_x, ff_y, ff_z the sphere center (default the box center);
+//! ff_dt 0.02; ff_n 1; ff_repr_level the finest level of the mesh (0..4); optional ff_spin 0,
+//! ff_sigma 0, ff_ppc 8, ff_mfrac 0.25, ff_seed 1, ff_cloud_level -1 (off); etavk must be 0.
+//! The set-up first runs dust_damping_amr, so its keys apply too.
 
 #include <algorithm>
 #include <array>
@@ -321,7 +327,6 @@ void Final(ParameterInput *, Mesh *pm) {Observe(pm);}
 }  // namespace
 
 void ProblemGenerator::DustFreeFall(ParameterInput *pin, const bool restart) {
-  dust::RequireLegacySpeciesInit(pin, "dust_freefall");  // legacy species keys only
   auto *pack = pmy_mesh_->pmb_pack;
   if (pack->pdust == nullptr || pack->ppart == nullptr || pack->pgrav == nullptr ||
       !pmy_mesh_->three_d || !pack->pdust->Clouds3D() || pack->pdust->nspecies != 1) {
@@ -331,7 +336,7 @@ void ProblemGenerator::DustFreeFall(ParameterInput *pin, const bool restart) {
       pin->GetString("gravity", "source") != "dust" || pin->GetString("gravity", "kick") != "dust") {
     Fatal("needs etavk = 0, <gravity>/source = kick = dust");
   }
-  // with drag (back_reaction = true, a finite taus_1) the sphere collapses through the
+  // with drag (back_reaction = true, a finite tau_s_1) the sphere collapses through the
   // gas; f(t) then is only the drag-free reference, and runs are compared with each other
   // (AMR against uniform fine)
   ff.fourpig = pin->GetReal("gravity", "four_pi_G");

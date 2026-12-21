@@ -60,11 +60,12 @@ rsolver = hllc
 <particles>
 particle_type = dust
 pusher = imex_dust
-ppc = 8                         # legacy sampling keys (dust_jeans reads taus_1 and eps_1)
 
 <dust>
 nspecies = 1
-taus_1 = 0.1
+tau_s_1 = 0.1
+epsilon_1 = 1.0     # dust-to-gas ratio
+ppc_1 = 8           # particles per cell
 back_reaction = true
 deposit = tsc
 dt_cfl = 0.5
@@ -76,7 +77,6 @@ refinable_mode = split_only
 enabled = true
 source = both
 kick = both
-setup = distributed
 solver = multigrid
 four_pi_G = 50.0
 vertical_bc = periodic
@@ -85,16 +85,14 @@ rtol = 1e-11
 <problem>
 pgen_name = dust_jeans
 user_hist = true
-check_equilibrium = false
 rho0 = 1.0
-eps_1 = 1.0
-dust_test_v0 = 0.0
-cloud_root_random = true
-root_placement = lattice
-particle_placement = random
-jeans_phase = 0.37
-jeans_sigma = 9.035597601378303
-jeans_dg = 8.692041727944386e-07
-jeans_ug = 1.2499677718935327e-06
-jeans_dd = 1e-06
-jeans_vd = 1.4380600220486312e-06
+dust_test_v0 = 0.0  # dust at rest before the mode is imprinted
+cloud_root_random = true  # root parents split to the leaves as refinable clouds
+root_placement = lattice  # root parents on a lattice
+particle_placement = random  # point particles: lattice | random (root parents: root_placement)
+jeans_phase = 0.37  # theta = k x + jeans_phase
+jeans_sigma = 9.035597601378303  # growth rate of the eigenpair (sigma, dg, ug, dd, vd)
+jeans_dg = 8.692041727944386e-07  # gas density amplitude (cos theta)
+jeans_ug = 1.2499677718935327e-06  # gas velocity amplitude (-sin theta)
+jeans_dd = 1e-06  # dust density amplitude (cos theta)
+jeans_vd = 1.4380600220486312e-06  # dust velocity amplitude (-sin theta)

@@ -30,6 +30,7 @@
 #include "srcterms/srcterms.hpp"
 #include "srcterms/turb_driver.hpp"
 #include "dust/dust.hpp"
+#include "gravity/gravity.hpp"
 #include "outputs.hpp"
 
 #if MPI_PARALLEL_ENABLED
@@ -56,155 +57,192 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
   // initialize vector containing number of output MBs per rank
   noutmbs.assign(global_variable::nranks, 0);
 
-  // check for valid choice of variables
-  int ivar = -1;
-  for (int i=0; i<(NOUTPUT_CHOICES); ++i) {
-    if (out_params.variable.compare(var_choice[i]) == 0) {ivar = i;}
+  // check for valid choice of variables (both variables of a 2-D pdf)
+  std::vector<std::string> checked_vars = {out_params.variable};
+  if (out_params.file_type == "pdf" && out_params.nbin2 > 0) {
+    checked_vars.push_back(out_params.variable_2);
   }
-  // dust_sN_rho, dust_sN_mom(1..3): checked as dust_species (165)
-  if (ivar < 0 && DustSpeciesVariable(out_params.variable) > 0) ivar = 165;
-  if (ivar < 0) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Variable '" << out_params.variable << "' in block '" << out_params.block_name
-       << "' in input file is not a valid choice" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
+  for (const std::string &vname : checked_vars) {
+    int ivar = -1;
+    for (int i=0; i<(NOUTPUT_CHOICES); ++i) {
+      if (vname.compare(var_choice[i]) == 0) {ivar = i;}
+    }
+    // dust_sN_rho, dust_sN_mom(1..3): checked as dust_species (165)
+    if (ivar < 0 && DustSpeciesVariable(vname) > 0) ivar = 165;
+    if (ivar < 0) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Variable '" << vname << "' in block '" << out_params.block_name
+         << "' in input file is not a valid choice" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
 
-  if (ivar >= 154 && ivar <= 158 &&
-      (pm->pmb_pack->pgrav == nullptr || out_params.include_gzs)) {
-    std::cerr << "### FATAL ERROR: gravity output requires gravity/enabled=true "
-              << "and active cells only (include_gzs=false)" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
-  // check that appropriate physics is defined for requested output variable
-  // TODO(@user): Index limits of variable choices below may change if more choices added
-  if ((ivar<16) && (pm->pmb_pack->phydro == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Hydro variable requested in <output> block '"
-       << out_params.block_name << "' but no Hydro object has been constructed."
-       << std::endl << "Input file is likely missing a <hydro> block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=16) && (ivar<50) && (pm->pmb_pack->pmhd == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of MHD variable requested in <output> block '"
-       << out_params.block_name << "' but no MHD object has been constructed."
-       << std::endl << "Input file is likely missing a <mhd> block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar==38) && (pm->pmb_pack->pdyngr == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of DynMHD variable requested in <output> block '"
-       << out_params.block_name << "' but no DynMHD object has been constructed."
-       << std::endl << "Input file is likely missing a <adm> or <z4c>, and/or <mhd> block"
-       << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar==50) && (pm->pmb_pack->pturb == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Force variable requested in <output> block '"
-       << out_params.block_name << "' but no Force object has been constructed."
-       << std::endl << "Input file is likely missing a <forcing> block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if (ivar==51 && (pm->pmb_pack->prad == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Radiation moments requested in <output> block '"
-       << out_params.block_name << "' but no Radiation object has been constructed."
-       << std::endl << "Input file is likely missing a <radiation> block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar==52 || ivar==53) &&
-      ((pm->pmb_pack->prad == nullptr) ||
-       (pm->pmb_pack->phydro == nullptr && pm->pmb_pack->pmhd == nullptr))) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Fluid Frame Radiation moments requested in <output> block '"
-       << out_params.block_name << "' but either Radiation object has not been "
-       << " constructed, or corresponding Hydro or MHD object missing" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=53) && (ivar<68) &&
-      (pm->pmb_pack->prad == nullptr || pm->pmb_pack->phydro == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Radiation Hydro variables requested in <output> block '"
-       << out_params.block_name << "' but Radiation and/or Hydro object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=68) && (ivar<88) &&
-      (pm->pmb_pack->prad == nullptr || pm->pmb_pack->pmhd == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Radiation MHD variables requested in <output> block '"
-       << out_params.block_name << "' but Radiation and/or MHD object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=88) && (ivar<106) && (pm->pmb_pack->padm == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of ADM variable requested in <output> block '"
-       << out_params.block_name << "' but ADM object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=106) && (ivar<129) && (pm->pmb_pack->pz4c == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Z4c variable requested in <output> block '"
-       << out_params.block_name << "' but Z4c object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=129) && (ivar<132) && (pm->pmb_pack->pz4c == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of weyl variable requested in <output> block '"
-       << out_params.block_name << "' but weyl object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=132) && (ivar<140) && (pm->pmb_pack->pz4c == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of constraint variables request in <output> block '"
-       << out_params.block_name << "' but Z4c object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar>=140) && (ivar<151) && (pm->pmb_pack->ptmunu == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of Tmunu variable requested in <output> block '"
-       << out_params.block_name << "' but no Tmunu object has been constructed."
-       << std::endl << "Input file is likely missing a <adm> block" << std::endl;
-  }
-  if ((ivar>=151) && (ivar<154) && (pm->pmb_pack->ppart == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output of particles requested in <output> block '"
-       << out_params.block_name << "' but particle object not constructed."
-       << std::endl << "Input file is likely missing corresponding block" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  // dust_total, dust_total_rho, dust_total_mom(1..3): a dust module, active
-  // cells
-  if ((ivar >= 159) && (ivar <= 165) &&
-      (pm->pmb_pack->pdust == nullptr || out_params.include_gzs)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output variable '" << out_params.variable << "' in <output> block '"
-       << out_params.block_name << "' needs a <dust> block and active cells only "
-       << "(ghost_zones = false)" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  // dust_sN_*: N = 1..nspecies
-  if (ivar == 165 &&
-      DustSpeciesVariable(out_params.variable) > pm->pmb_pack->pdust->nspecies) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output variable '" << out_params.variable << "' in <output> block '"
-       << out_params.block_name << "': the run has " << pm->pmb_pack->pdust->nspecies
-       << " dust species (<dust>/nspecies)" << std::endl;
-    exit(EXIT_FAILURE);
-  }
-  if ((ivar==153) && (pm->pmb_pack->pdust == nullptr)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-       << "Output variable 'dust_d' requested in <output> block '"
-       << out_params.block_name << "' but no dust object has been constructed."
-       << std::endl << "Input file is likely missing a <dust> block" << std::endl;
-    exit(EXIT_FAILURE);
+    if (ivar >= 154 && ivar <= 158 &&
+        (pm->pmb_pack->pgrav == nullptr || out_params.include_gzs)) {
+      std::cerr << "### FATAL ERROR: gravity output requires gravity/enabled=true "
+                << "and active cells only (include_gzs=false)" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    // check that appropriate physics is defined for requested output variable
+    // TODO(@user): Index limits of variable choices below may change if more choices
+    // added
+    if ((ivar<16) && (pm->pmb_pack->phydro == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Hydro variable requested in <output> block '"
+         << out_params.block_name << "' but no Hydro object has been constructed."
+         << std::endl << "Input file is likely missing a <hydro> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=16) && (ivar<50) && (pm->pmb_pack->pmhd == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of MHD variable requested in <output> block '"
+         << out_params.block_name << "' but no MHD object has been constructed."
+         << std::endl << "Input file is likely missing a <mhd> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar==38) && (pm->pmb_pack->pdyngr == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of DynMHD variable requested in <output> block '"
+         << out_params.block_name << "' but no DynMHD object has been constructed."
+         << std::endl << "Input file is likely missing a <adm> or <z4c>, and/or <mhd> "
+         << "block"
+         << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar==50) && (pm->pmb_pack->pturb == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Force variable requested in <output> block '"
+         << out_params.block_name << "' but no Force object has been constructed."
+         << std::endl << "Input file is likely missing a <forcing> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if (ivar==51 && (pm->pmb_pack->prad == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Radiation moments requested in <output> block '"
+         << out_params.block_name << "' but no Radiation object has been constructed."
+         << std::endl << "Input file is likely missing a <radiation> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar==52 || ivar==53) &&
+        ((pm->pmb_pack->prad == nullptr) ||
+         (pm->pmb_pack->phydro == nullptr && pm->pmb_pack->pmhd == nullptr))) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Fluid Frame Radiation moments requested in <output> block '"
+         << out_params.block_name << "' but either Radiation object has not been "
+         << " constructed, or corresponding Hydro or MHD object missing" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=53) && (ivar<68) &&
+        (pm->pmb_pack->prad == nullptr || pm->pmb_pack->phydro == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Radiation Hydro variables requested in <output> block '"
+         << out_params.block_name << "' but Radiation and/or Hydro object not "
+         << "constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=68) && (ivar<88) &&
+        (pm->pmb_pack->prad == nullptr || pm->pmb_pack->pmhd == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Radiation MHD variables requested in <output> block '"
+         << out_params.block_name << "' but Radiation and/or MHD object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=88) && (ivar<106) && (pm->pmb_pack->padm == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of ADM variable requested in <output> block '"
+         << out_params.block_name << "' but ADM object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=106) && (ivar<129) && (pm->pmb_pack->pz4c == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Z4c variable requested in <output> block '"
+         << out_params.block_name << "' but Z4c object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=129) && (ivar<132) && (pm->pmb_pack->pz4c == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of weyl variable requested in <output> block '"
+         << out_params.block_name << "' but weyl object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=132) && (ivar<140) && (pm->pmb_pack->pz4c == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of constraint variables request in <output> block '"
+         << out_params.block_name << "' but Z4c object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=140) && (ivar<151) && (pm->pmb_pack->ptmunu == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of Tmunu variable requested in <output> block '"
+         << out_params.block_name << "' but no Tmunu object has been constructed."
+         << std::endl << "Input file is likely missing a <adm> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar>=151) && (ivar<154) && (pm->pmb_pack->ppart == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of particles requested in <output> block '"
+         << out_params.block_name << "' but particle object not constructed."
+         << std::endl << "Input file is likely missing corresponding block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    // dust_total, dust_total_rho, dust_total_mom(1..3): a dust module, active
+    // cells
+    if ((ivar >= 159) && (ivar <= 165) &&
+        (pm->pmb_pack->pdust == nullptr || out_params.include_gzs)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output variable '" << vname << "' in <output> block '"
+         << out_params.block_name << "' needs a <dust> block and active cells only "
+         << "(ghost_zones = false)" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    // dust_sN_*: N = 1..nspecies
+    if (ivar == 165 &&
+        DustSpeciesVariable(vname) > pm->pmb_pack->pdust->nspecies) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output variable '" << vname << "' in <output> block '"
+         << out_params.block_name << "': the run has " << pm->pmb_pack->pdust->nspecies
+         << " dust species (<dust>/nspecies)" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if ((ivar==153) && (pm->pmb_pack->pdust == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output variable 'dust_d' requested in <output> block '"
+         << out_params.block_name << "' but no dust object has been constructed."
+         << std::endl << "Input file is likely missing a <dust> block" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if (ivar==166 && (pm->pmb_pack->pmggrav == nullptr)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+         << std::endl
+         << "Output of gravity potential requested in <output> block '"
+         << out_params.block_name << "' but gravity object not constructed."
+         << std::endl << "Input file is likely missing a <gravity> block or "
+         << "<hydro_srcterms>/self_gravity = true" << std::endl;
+      exit(EXIT_FAILURE);
+    }
   }
 
   // Now load STL vector of output variables
@@ -215,12 +253,13 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
 
   variables.push_back(out_params.variable);
   if (out_params.file_type == "pdf") {
-    if (out_params.nbin2 > 1) {
+    if (out_params.nbin2 > 0) {   // a 2-D pdf (as PDFOutput)
       variables.push_back(out_params.variable_2);
     }
   }
 
 
+  std::size_t nfirst = 0;   // number of outvars of the first variable (pdf check below)
   for (const auto& variable : variables) {
     if (variable == "gravity" || variable == "gravity_phi" ||
         variable == "gravity_g1" || variable == "gravity_g2" || variable == "gravity_g3") {
@@ -664,6 +703,19 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
       outvars.emplace_back("force3",2,&(pm->pmb_pack->pturb->force));
     }
 
+    // gravity potential
+    if (variable.compare("grav_phi") == 0) {
+      if (pm->pmb_pack->pmggrav == nullptr) {   // also as the second variable of a pdf
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "Output variable 'grav_phi' in <output> block '"
+                  << out_params.block_name << "' needs the multigrid gravity "
+                  << "(<hydro_srcterms>/self_gravity = true)" << std::endl;
+        exit(EXIT_FAILURE);
+      }
+      outvars.emplace_back("grav_phi",0,&(pm->pmb_pack->pmggrav->phi));
+      needs_mg_phi = true;
+    }
+
     // ADM variables, excluding gauge
     for (int v = 0; v < adm::ADM::nadm - 4; ++v) {
       if (variable.compare("adm") == 0 ||
@@ -750,6 +802,7 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
       outvars.emplace_back("r23_ff",moments_offset+8,&(derived_var));
       outvars.emplace_back("r33_ff",moments_offset+9,&(derived_var));
     }
+    if (&variable == &variables.front()) nfirst = outvars.size();
   }
 
   // particle density binned to mesh
@@ -840,8 +893,37 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
     }
   }
 
+  // a 2-D pdf bins outvars[0] (variable) against outvars[1] (variable_2): each must be
+  // one scalar of the list above, in that order.  (The variables added after the list,
+  // e.g. dust_d, are added for the first variable only, so they would come last or not
+  // at all, and they reuse the first columns of derived_var.)
+  if (out_params.file_type == "pdf" && out_params.nbin2 > 0 &&
+      (nfirst != 1 || outvars.size() != 2)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<" << out_params.block_name << ">: a 2-D pdf needs 'variable' and "
+              << "'variable_2' to be one scalar each (e.g. hydro_w_d), not dust_d, "
+              << "prtcl_d, dust_total* or dust_s*" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
   // initialize vector containing number of output MBs per rank
   noutmbs.assign(global_variable::nranks, 0);
+}
+
+//----------------------------------------------------------------------------------------
+// BaseTypeOutput::SkipOutputFile()
+// no file for this frame; file_number and last_time advance as in WriteOutputFile, so the
+// later frames keep their numbers and times
+
+void BaseTypeOutput::SkipOutputFile(Mesh *pm, ParameterInput *pin) {
+  out_params.file_number++;
+  if (out_params.last_time < 0.0) {
+    out_params.last_time = pm->time;
+  } else {
+    out_params.last_time += out_params.dt;
+  }
+  pin->SetInteger(out_params.block_name, "file_number", out_params.file_number);
+  pin->SetReal(out_params.block_name, "last_time", out_params.last_time);
 }
 
 //----------------------------------------------------------------------------------------

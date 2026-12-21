@@ -35,7 +35,7 @@ int main() {
   const std::uint64_t m64 = RefineTagMax(true), m32 = RefineTagMax(false);
   Expect(m64 == std::numeric_limits<std::uint64_t>::max() - 1, "64-bit maximum 2^64 - 2", m64, 0);
   Expect(m32 == (one << 31) - 1, "int32 maximum 2^31 - 1", m32, 0);
-  // the review example: split 8, tags 1 and 2^61 + 1 (8 (2^61 + 1) wraps to 8)
+  // an example: split 8, tags 1 and 2^61 + 1 (8 (2^61 + 1) wraps to 8)
   std::uint64_t last = 0;
   Expect(RefineChildTagsFit(1, 8, m64, &last) && last == 15, "tag 1, split 8: children 8 .. 15", 1, 8);
   Expect(!RefineChildTagsFit((one << 61) + 1, 8, m64), "tag 2^61 + 1, split 8 rejected", (one << 61) + 1, 8);

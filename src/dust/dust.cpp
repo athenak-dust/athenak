@@ -91,7 +91,6 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
               << "<dust> block requires <particles>/particle_type = dust" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  CheckRetiredCoupling(pin);   // retired-compat (coupling = hybrid, dust_input.hpp)
   // Driver is constructed after physics modules, so read the coupling and integrator
   // directly from the input while validating the module configuration.
   {
@@ -117,26 +116,6 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
               << "Dust coupling=imex requires integrator=imex2+, while coupling=pc2 "
               << "requires integrator=rk2" << std::endl;
     std::exit(EXIT_FAILURE);
-  }
-  // keys of earlier versions that are no longer read (one NOTE each; the run goes on).
-  // Refined meshes, adaptive refinement, 3-D and several MPI ranks need no opt-in (the supported
-  // configurations are checked below, in CheckMultiRank and in CheckClouds3D).
-  if (global_variable::my_rank == 0) {
-    NoteDroppedKey(pin, "dust", "experimental_static_smr", "refined meshes need no opt-in");
-    NoteDroppedKey(pin, "dust", "experimental_amr", "adaptive meshes need no opt-in");
-    NoteDroppedKey(pin, "dust", "experimental_3d", "3-D refinable clouds need no opt-in");
-    NoteDroppedKey(pin, "dust", "experimental_mpi", "several MPI ranks need no opt-in");
-    NoteDroppedKey(pin, "dust", "experimental_3d_shear_plain",
-                   "test option removed: 3-D clouds take the sheared image across shear-periodic x1");
-    NoteDroppedKey(pin, "dust", "experimental_smr_measure_correction",
-                   "acted only with the removed smooth_p2 transfer");
-    NoteDroppedKey(pin, "dust", "experimental_smr_blend_width_cells",
-                   "acted only with the removed smooth_p2 transfer");
-    if (pin->DoesParameterExist("dust", "experimental_smr_transfer")) {
-      std::cout << "# NOTE: <dust>/experimental_smr_transfer = "
-                << pin->GetString("dust", "experimental_smr_transfer")
-                << " is read as <dust>/amr_pic (replace the old key)" << std::endl;
-    }
   }
   // <dust>/amr_pic (dust_input.hpp): refinable_cloud (default on a refined mesh) or
   // instant_switch; on a uniform mesh the point particles (none) unless refinable_cloud is given
@@ -177,13 +156,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
               << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  if (global_variable::my_rank == 0) {
-    NoteDroppedKey(pin, "dust", "test_cloud_dc1",
-                   "prototype key, replaced by <dust>/drag_solver");
-    NoteDroppedKey(pin, "dust", "test_cloud_dc_sweeps",
-                   "prototype key, replaced by <dust>/drag_solver = dc1 / dc2");
-  }
-  // <dust>/point_sort_interval = N (default 50; 0: never): point particles (no refinable clouds)
+  // <dust>/test_point_sort_interval = N (default 50; 0: never): point particles (no refinable clouds)
   // are reordered in their arrays by (MeshBlock, k, j, i) of their cell every N cycles, at the
   // start of the cycle (RefineClouds -> SortParticles, the cloud path's sort).  The TSC
   // deposits and gathers then touch neighboring cells from neighboring threads (a fresh
@@ -196,7 +169,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   if (smr_transfer_mode != DustSMRTransfer::refinable_cloud) {
     // default 50: the step time stays flat over the 50 cycles between sorts, and the sort costs
     // little per cycle at this interval; 0 turns it off
-    point_sort_interval = std::max(0, pin->GetOrAddInteger("dust", "point_sort_interval", 50));
+    point_sort_interval = std::max(0, TestKeyInt(pin, "dust", "test_point_sort_interval", 50));
   }
   // compensated (Kahan) particle position update (the columns are allocated by Particles,
   // which reads the same key)
@@ -214,17 +187,17 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // the radial boundaries on the sheared image)
   shear3d = cloud_dim == 3 &&
       pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x1] == BoundaryFlag::shear_periodic;
-  // (test) false: particles crossing an x1 face after the push take the shear offset of the start
-  // of the step, as the routing of point particles does
-  if (shear3d) shear3d_route_fix = pin->GetOrAddBoolean("dust", "cloud_shear_route_time", true);
+  // (hidden test_shear_route_start = true: particles crossing an x1 face after the push take the
+  // shear offset of the start of the step)
+  if (shear3d) shear3d_route_fix = !ShearRouteStart(pin, "cloud_shear_route_time");
   // (the shear-image lists are cached, always: bitwise the same results as
   // without the cache)
   // 3-D clouds at physical x3 faces fold their supports back (dropping the ghost deposits has no
   // cloud version)
   if (cloud_dim == 3 && pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic &&
-      pin->GetOrAddString("dust", "x3_ghost_deposit", "fold") != "fold") {
+      TestKeyString(pin, "dust", "test_x3_ghost_deposit", "fold") != "fold") {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "3-D refinable clouds at physical x3 faces: x3_ghost_deposit = fold only "
+              << "3-D refinable clouds at physical x3 faces: test_x3_ghost_deposit = fold only "
               << "(the supports fold back)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
@@ -300,7 +273,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
                    BoundaryFlag::shear_periodic);
   // physical x3 faces in 3-D (a stratified box): particles reflect or leave
   // (<dust>/particle_x3_bc), ghost deposits beyond the faces fold back (or are dropped,
-  // <dust>/x3_ghost_deposit); the PC2 gather reads the gas ghost cells of the gas boundary
+  // <dust>/test_x3_ghost_deposit); the PC2 gather reads the gas ghost cells of the gas boundary
   // conditions, imex the u* ghost cells.
   const bool x3_phys = pmy_pack->pmesh->three_d &&
       pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic;
@@ -343,10 +316,10 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
 
   // (2) read parameters ----------------------------------------------------------------
   back_reaction = pin->GetOrAddBoolean("dust","back_reaction",true);
-  gamma_switch  = pin->GetOrAddBoolean("dust","gamma_switch",false);
+  gamma_switch  = TestKeyBool(pin, "dust","test_gamma_switch",false);
   if (coupling == DustCoupling::pc2 && gamma_switch) {
     if (global_variable::my_rank == 0) {
-      std::cout << "# WARNING (dust): <dust>/gamma_switch=true has no effect for "
+      std::cout << "# WARNING (dust): <dust>/test_gamma_switch=true has no effect for "
                 << "coupling=pc2"
                 << "; gamma_switch only modifies the imex2+ tableau and will be ignored."
                 << std::endl;
@@ -355,13 +328,8 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   }
   stopping_times_initialized = false;
   dt_cfl        = pin->GetOrAddReal("dust","dt_cfl",0.5);
-  // <dust>/dust_to_gas is the legacy total (to be deprecated); with
-  // the new abundance keys it is not read (mixing is an error, dust_species.cpp) and holds the
-  // sum of epsilon_N / Z_N for the default masses
-  {
-    const SpeciesTable &st = Species(pin);
-    dust_to_gas = st.new_init ? st.total : pin->GetOrAddReal("dust","dust_to_gas",0.01);
-  }
+  // the total dust abundance: the sum of epsilon_N / Z_N of the species table
+  dust_to_gas = Species(pin).total;
 
   // PC2 feedback stiffness monitor, optional dt limit and predictor damping: the damping (as
   // Athena-C) on by default, the dt limit left to the user (off)
@@ -428,20 +396,16 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     std::string solver = pin->GetOrAddString("dust", "drag_solver", def_solver);
     if (solver.compare("local") == 0) {
       drag_solver = DustDragSolver::local;
-    } else if (solver.compare("applya") == 0) {
-      drag_solver = DustDragSolver::applya;
     } else if (solver.compare("dc1") == 0) {
       drag_solver = DustDragSolver::dc1;
     } else if (solver.compare("dc2") == 0) {
       drag_solver = DustDragSolver::dc2;
     } else if (solver.compare("pcg") == 0) {
       drag_solver = DustDragSolver::pcg;
-    } else if (solver.compare("adaptive") == 0) {
-      drag_solver = DustDragSolver::adaptive;
     } else {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                 << std::endl << "<dust>/drag_solver = '" << solver
-                << "' not recognized (must be local, applya, dc1, dc2, pcg, or adaptive)"
+                << "' not recognized (must be local, dc1, dc2 or pcg)"
                 << std::endl;
       std::exit(EXIT_FAILURE);
     }
@@ -476,26 +440,51 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
               << "): give dust/drag_solver=local" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  drag_rtol = pin->GetOrAddReal("dust", "drag_rtol", 1.0e-11);
-  drag_atol = pin->GetOrAddReal("dust", "drag_atol", 1.0e-14);
-  drag_iter_max = pin->GetOrAddInteger("dust", "drag_iter_max", 200);
+  drag_rtol = TestKeyReal(pin, "dust", "test_drag_rtol", 1.0e-11);
+  drag_atol = TestKeyReal(pin, "dust", "test_drag_atol", 1.0e-14);
+  drag_iter_max = TestKeyInt(pin, "dust", "test_drag_iter_max", 200);
   drag_diagnostic_interval = TestKeyInt(pin, "dust", "test_drag_diagnostic_interval", 0);
-  adaptive_order_c = pin->GetOrAddReal("dust", "drag_adaptive_order_c", 0.25);
-  adaptive_rtol_max = pin->GetOrAddReal("dust", "drag_adaptive_rtol_max", 1.0e-3);
-  adaptive_tref = pin->GetOrAddReal("dust", "drag_adaptive_tref", 1.0);
-  adaptive_state_floor = pin->GetOrAddReal("dust", "drag_adaptive_state_floor", 1.0);
+  // hidden <dust>/test_dc_nsweeps = N (default: absent = 0 = off): the number of defect-correction
+  // sweeps per working stage of drag_solver = dc1 / dc2, for refinable clouds
+  // (CloudDefectCorrection, 2-D and 3-D) and for point particles (SolveCoupledStage) alike.
+  //  - N = 1 .. kDcSweepsMax replaces the count of either solver (dc1 with N = 2 is dc2, bitwise;
+  //    dc2 with N = 1 is dc1); every sweep costs one more application of the coupled operator
+  //    (gather, deposit and one u* exchange).  0: off, the solver's own count (1 / 2).  Any other
+  //    value stops the run.
+  //  - N > 0 needs a run in which the sweeps take place: drag_solver = dc1 or dc2 (given or the
+  //    default), coupling = imex and back-reaction.  Otherwise the run stops (checked below, once
+  //    the solver of this run is settled) instead of ignoring the key.
+  //  - restart: a given key is stored in the restart file and applies again unless it is given
+  //    anew; it cannot be removed, test_dc_nsweeps = 0 turns it off.  A new key cannot be added on
+  //    the command line of a restart (give it in an -i file).
+  {
+    const char *key = "test_dc_nsweeps";
+    dc_nsweeps_key_ = key;
+    // (the value as written: GetInteger's atoi would take 2.5 as 2 and a word as 0)
+    if (pin->DoesParameterExist("dust", key)) {
+      const std::string v = pin->GetString("dust", key);
+      char *e = nullptr;
+      const long long n = std::strtoll(v.c_str(), &e, 10);
+      if (e == v.c_str() || *e != '\0' || n < 0 || n > kDcSweepsMax) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                  << "<dust>/" << key << " = " << v << " must be an integer, 0 (off) or 1 .. "
+                  << kDcSweepsMax << " (defect-correction sweeps of drag_solver = dc1 / dc2)"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      dc_nsweeps_test_ = static_cast<int>(n);
+    }
+    // (its NOTE: with the clouds' dc1 / dc2 line, or after the check below for point particles)
+  }
   if (drag_rtol <= 0.0 || drag_atol < 0.0 || drag_iter_max < 1 ||
-      drag_diagnostic_interval < 0 || adaptive_order_c <= 0.0 ||
-      adaptive_rtol_max <= 0.0 || adaptive_tref <= 0.0 ||
-      adaptive_state_floor <= 0.0) {
+      drag_diagnostic_interval < 0) {
     // (drag_fail_policy, whose only value was abort, is no longer read)
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
               << std::endl << "Invalid coupled drag-solver tolerance/iteration policy"
               << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  if (global_variable::my_rank == 0 &&
-      (drag_solver == DustDragSolver::pcg || drag_solver == DustDragSolver::adaptive)) {
+  if (global_variable::my_rank == 0 && drag_solver == DustDragSolver::pcg) {
     solver_pcg_iteration_hist.assign(static_cast<std::size_t>(drag_iter_max) + 1, 0);
   }
 
@@ -537,7 +526,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   // per-species stopping times from the resolved species table (dust_species.cpp):
-  // tau_s_N, stokes_N or the power law, or the legacy taus_N (to be deprecated)
+  // tau_s_N, stokes_N, or the power law / continuous distribution
   {
     const SpeciesTable &st = Species(pin);
     nspecies = st.nspecies;
@@ -636,9 +625,9 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       {
         static const char *const keys[] = {
             "cloud_merge", "cloud_merge_stencil", "cloud_merge_budget_kappa", "cloud_merge_alpha",
-            "test_cloud_merge_alpha_leaf", "cloud_merge_budget", "cloud_merge_schedule",
+            "test_cloud_merge_alpha_leaf", "cloud_merge_budget",
             "cloud_merge_dt_omega", "cloud_merge_interval", "cloud_resample",
-            "cloud_resample_eta", "cloud_resample_cold_alpha", "cloud_resample_schedule",
+            "cloud_resample_eta", "cloud_resample_cold_alpha",
             "cloud_resample_dt", "cloud_resample_dt_omega", "cloud_resample_interval",
             "test_resample_after_regrid"};
         refinable_given.clear();
@@ -664,8 +653,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
                   << std::endl;
         std::exit(EXIT_FAILURE);
       }
-      // (the clouds gather the linear reconstruction of the leaves; cloud_gather_order = 1 was
-      // retired)  // retired-compat
+      // (the clouds gather the linear reconstruction of the leaves)
       // the cloud residual rule (test_imex_residual_to_center_upto_nominal): its gather blend
       // needs a gather with the deposit's own weights (the transition clouds' mode 2, the only one)
       {
@@ -695,7 +683,8 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
           pin->SetString("dust", "drag_solver", "local");
         }
         cloud_dc1 = ok && back_reaction;
-        cloud_dc_sweeps = (drag_solver == DustDragSolver::dc2) ? 2 : 1;
+        cloud_dc_sweeps = (dc_nsweeps_test_ > 0) ? dc_nsweeps_test_ :
+                          (drag_solver == DustDragSolver::dc2) ? 2 : 1;
       } else if (drag_solver == DustDragSolver::local && solver_default_dc1_) {
         // (local where dc1 would be the default)
         if (coupling == DustCoupling::imex) {
@@ -703,18 +692,17 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
         }
       }
       if (cloud_dc1) {
-        cloud_dc1_opcheck = pin->DoesParameterExist("dust", "test_cloud_dc1_opcheck") &&
-                            pin->GetBoolean("dust", "test_cloud_dc1_opcheck");
-        // one blend value for the correction's operator, the kick and the operator check: off
+        // one blend value for the correction's operator and the kick: off
         imex_gather_blend = false;
         if (global_variable::my_rank == 0) {
-          std::cout << "# NOTE (dust): " << (cloud_dim == 3 ? "3-D" : "2-D") << " clouds, drag_solver = dc"
-                    << cloud_dc_sweeps << ": "
+          std::cout << "# NOTE (dust): " << (cloud_dim == 3 ? "3-D" : "2-D") << " clouds, drag_solver = "
+                    << (drag_solver == DustDragSolver::dc2 ? "dc2" : "dc1")
+                    << (dc_nsweeps_test_ > 0 ? " with " + dc_nsweeps_key_ + " = " +
+                                               std::to_string(dc_nsweeps_test_) : "") << ": "
                     << cloud_dc_sweeps
                     << " defect-correction sweep(s) of the lumped IMEX solve per working stage "
                     << "(the clouds' gather and deposit), gather blend "
-                    << "off"
-                    << (cloud_dc1_opcheck ? ", operator check every stage" : "") << std::endl;
+                    << "off" << std::endl;
         }
       }
       // 2-D clouds: the IMEX residual is split as for the points and the 3-D clouds
@@ -757,29 +745,38 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       // that holds the merge cell (alpha 2^gap H / tau when the leaf is gap levels coarser);
       // on by default
       cloud_merge_alpha_leaf = TestKeyBool(pin, "dust", "test_cloud_merge_alpha_leaf", true);
-      cloud_merge_interval = pin->GetOrAddInteger("dust", "cloud_merge_interval", 10);
       // merge schedule in physical time, burst after derefinement
       {
         Real om = 0.0;
         if (pin->DoesBlockExist("shearing_box") && pin->DoesParameterExist("shearing_box", "omega0")) {
           om = pin->GetReal("shearing_box", "omega0");
         }
-        // physical time (every cloud_merge_dt_omega = 0.25
-        // / omega0) whenever omega0 is given, cycles otherwise
-        const std::string ms = pin->GetOrAddString("dust", "cloud_merge_schedule",
-                                                   (om > 0.0) ? "time" : "cycle");
         auto fatal = [](const std::string &msg) {
           std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
                     << msg << std::endl;
           std::exit(EXIT_FAILURE);
         };
-        if (ms == "time") {
+        // the mode follows from the key given: cloud_merge_dt_omega (physical time, every dt /
+        // omega0) or cloud_merge_interval (cycles); neither: every 0.25 / omega0 whenever omega0
+        // is given, every 10 cycles otherwise.  Both: the more explicit one (dust_input.hpp
+        // GivenRank: command line, input file, restart header, a stored default); the other is
+        // dropped from the parameters
+        const int ri = GivenRank(pin, "dust", "cloud_merge_interval");
+        const int rd = GivenRank(pin, "dust", "cloud_merge_dt_omega");
+        if (ri >= 0 && ri == rd) {
+          fatal("give one of cloud_merge_interval (cycles) and cloud_merge_dt_omega (physical "
+                "time)");
+        }
+        const bool by_time = (ri < 0 && rd < 0) ? (om > 0.0) : (rd > ri);
+        if (by_time) {
+          EraseKey(pin, "dust", "cloud_merge_interval");
           cloud_merge_by_time = true;
-          if (!(om > 0.0)) fatal("cloud_merge_schedule = time needs <shearing_box>/omega0 > 0");
+          if (!(om > 0.0)) fatal("cloud_merge_dt_omega needs <shearing_box>/omega0 > 0");
           cloud_merge_dt = pin->GetOrAddReal("dust", "cloud_merge_dt_omega", 0.25)/om;
           if (!(cloud_merge_dt > 0.0)) fatal("cloud_merge_dt_omega must be > 0");
-        } else if (ms != "cycle") {
-          fatal("cloud_merge_schedule must be cycle or time");
+        } else {
+          EraseKey(pin, "dust", "cloud_merge_dt_omega");
+          cloud_merge_interval = pin->GetOrAddInteger("dust", "cloud_merge_interval", 10);
         }
         // the merge bursts after a derefinement: <dust>/test_merge_after_derefine (hidden; off
         // or "dt [interval]", MergeAfterDerefine in dust_input.hpp)
@@ -821,66 +818,72 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       // R (resampling) on in default and careful_merge, with the production clock below; off in
       // split_only
       cloud_resample = preset_bool("cloud_resample", !split_only);
-      // <dust>/cloud_resample_schedule = cycle (every
-      // cloud_resample_interval cycles) or time (event k at t0 + k dt, dt from
-      // cloud_resample_dt in code time or cloud_resample_dt_omega in units of 1/omega0).  Only
-      // the chosen mode triggers; keys of the other mode are ignored with a warning (the input
-      // kept in a restart file still carries them when a run switches modes at a restart).
+      // R: cycles (every cloud_resample_interval cycles) or physical time (event k at t0 + k dt,
+      // dt from cloud_resample_dt in code time or cloud_resample_dt_omega in units of 1/omega0).
+      // The mode follows from the key given; neither: every 0.25 / omega0 whenever omega0 is
+      // given, every 625 cycles otherwise.  Keys of both modes: the more explicit one (GivenRank);
+      // at a restart a change of mode against the file's stored plan needs
+      // cloud_resample_schedule_reset = true.  The key of the other mode is dropped.
       {
         auto fatal = [](const std::string &msg) {
           std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
                     << msg << std::endl;
           std::exit(EXIT_FAILURE);
         };
-        const bool g_int = pin->DoesParameterExist("dust", "cloud_resample_interval");
-        const bool g_dt = pin->DoesParameterExist("dust", "cloud_resample_dt");
-        bool g_dto = pin->DoesParameterExist("dust", "cloud_resample_dt_omega");
-        const bool g_rst = pin->DoesParameterExist("dust", "cloud_resample_schedule_reset");
         if (pin->DoesBlockExist("shearing_box") &&
             pin->DoesParameterExist("shearing_box", "omega0")) {
           cloud_resample_omega = pin->GetReal("shearing_box", "omega0");
         }
-        // physical time whenever omega0 is given (every
-        // cloud_resample_dt_omega = 1 / omega0 unless cloud_resample_dt is given), cycles otherwise
-        const std::string sched = pin->GetOrAddString("dust", "cloud_resample_schedule",
-                                                      (cloud_resample_omega > 0.0) ? "time" : "cycle");
-        // every 0.25 / omega0 by default, with no resampling after the
-        // regrids: G and R on their schedules only
-        if (sched == "time" && !g_dt && !g_dto && cloud_resample_omega > 0.0) {
-          pin->GetOrAddReal("dust", "cloud_resample_dt_omega", 0.25);
-          g_dto = true;
+        const int ri = GivenRank(pin, "dust", "cloud_resample_interval");
+        const int rdt = GivenRank(pin, "dust", "cloud_resample_dt");
+        const int rdo = GivenRank(pin, "dust", "cloud_resample_dt_omega");
+        const int rd = std::max(rdt, rdo);
+        if (ri >= 0 && ri == rd) {
+          fatal("give one of cloud_resample_interval (cycles) and cloud_resample_dt / "
+                "cloud_resample_dt_omega (physical time)");
         }
-        auto ignored = [](const std::string &keys, const std::string &mode) {
-          if (global_variable::my_rank == 0) {
-            std::cout << "# WARNING: " << keys << " ignored: cloud_resample_schedule = " << mode
-                      << std::endl;
+        const bool by_time = (ri < 0 && rd < 0) ? (cloud_resample_omega > 0.0) : (rd > ri);
+        // the mode planned by the restart file (its header as written) changes only with the
+        // reset switch
+        const int hmode = HeaderResampleMode();
+        if (hmode >= 0 && (hmode == 1) != by_time) {
+          const bool reset = pin->DoesParameterExist("dust", "cloud_resample_schedule_reset") &&
+                             pin->GetBoolean("dust", "cloud_resample_schedule_reset");
+          if (!reset) {
+            fatal(std::string("the restart file plans the resampling ") +
+                  (by_time ? "in cycles" : "in physical time") +
+                  ", the input in " + (by_time ? "physical time" : "cycles") +
+                  "; set <dust>/cloud_resample_schedule_reset = true to change it");
           }
-        };
-        if (sched == "time") {
+        }
+        if (by_time) {
+          EraseKey(pin, "dust", "cloud_resample_interval");
+          if (rdt >= 0 && rdt == rdo) {
+            fatal("give one of cloud_resample_dt and cloud_resample_dt_omega");
+          }
+          if (rdt >= 0 && rdo >= 0) {   // the less explicit of the two is dropped
+            EraseKey(pin, "dust", rdt > rdo ? "cloud_resample_dt_omega" : "cloud_resample_dt");
+          }
           cloud_resample_by_time = true;
-          if (g_int) ignored("cloud_resample_interval", "time");
-          if (g_dt == g_dto) {
-            fatal("cloud_resample_schedule = time needs exactly one of cloud_resample_dt and "
-                  "cloud_resample_dt_omega");
-          }
+        } else {
+          EraseKey(pin, "dust", "cloud_resample_dt");
+          EraseKey(pin, "dust", "cloud_resample_dt_omega");
+        }
+        const bool g_dt = pin->DoesParameterExist("dust", "cloud_resample_dt");
+        const bool g_dto = by_time && !g_dt;   // (cloud_resample_dt_omega, default 0.25)
+        if (by_time) {
           if (g_dto) {
             if (!(cloud_resample_omega > 0.0)) {
               fatal("cloud_resample_dt_omega needs <shearing_box>/omega0 > 0");
             }
-            cloud_resample_dt = pin->GetReal("dust", "cloud_resample_dt_omega")/cloud_resample_omega;
+            cloud_resample_dt = pin->GetOrAddReal("dust", "cloud_resample_dt_omega", 0.25)/
+                                cloud_resample_omega;
           } else {
             cloud_resample_dt = pin->GetReal("dust", "cloud_resample_dt");
           }
           if (!(cloud_resample_dt > 0.0)) fatal("the resampling interval must be > 0");
           cloud_resample_schedule_reset =
               pin->GetOrAddBoolean("dust", "cloud_resample_schedule_reset", false);
-        } else if (sched == "cycle") {
-          if (g_dt || g_dto || g_rst) {
-            ignored("cloud_resample_dt, cloud_resample_dt_omega and "
-                    "cloud_resample_schedule_reset", "cycle");
-          }
-        } else {
-          fatal("cloud_resample_schedule must be cycle or time");
         }
       }
       if (!cloud_resample_by_time) {
@@ -947,9 +950,9 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       // block patches of a rank are resampled in consecutive batches of about this many pairs
       // (patches are independent, so the result is that of one pass).  A target: a base patch with
       // more pairs is a batch of its own; the hard limit is 2^31 - 1 pairs per batch
-      cloud_resample_batch_pairs = static_cast<long long>(pin->GetOrAddReal("dust",
-          "cloud_resample_batch_pairs", 268435456.0));   // 2^28 (2^30 in earlier versions)
-      cloud_resample_threads = pin->GetOrAddInteger("dust", "cloud_resample_threads", 1);
+      cloud_resample_batch_pairs = static_cast<long long>(TestKeyReal(pin, "dust",
+          "test_cloud_resample_batch_pairs", 268435456.0));   // 2^28 (2^30 in earlier versions)
+      cloud_resample_threads = TestKeyInt(pin, "dust", "test_cloud_resample_threads", 1);
       // (3-D refinable clouds only; 2-D ignores it): the device solve leaves out the
       // patches of n clouds on nl leaves with n <= 7 nl + 9 (+ the cross-moment rows in a flagged
       // patch; the nominal rows: no null vector is certain there).  false: every patch is solved
@@ -1000,11 +1003,11 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       // default execution space is not a host space (GPU builds), the threaded host solver
       // otherwise (on a CPU build the host solver is much faster than the device code)
       // (3-D refinable clouds have only the device solver, which also runs on a CPU)
-      cloud_resample_device = pin->GetOrAddBoolean("dust", "cloud_resample_device",
+      cloud_resample_device = TestKeyBool(pin, "dust", "test_cloud_resample_device",
           !std::is_same<DevExeSpace, Kokkos::DefaultHostExecutionSpace>::value || cloud_dim == 3);
-      cloud_resample_device_mem_mb = pin->GetOrAddInteger("dust", "cloud_resample_device_mem_mb", 2048);
+      cloud_resample_device_mem_mb = TestKeyInt(pin, "dust", "test_cloud_resample_device_mem_mb", 2048);
       // default 1024: with the patch split, the resampling was faster than with 512
-      cloud_resample_device_wide_team = pin->GetOrAddInteger("dust", "cloud_resample_device_wide_team", 1024);
+      cloud_resample_device_wide_team = TestKeyInt(pin, "dust", "test_cloud_resample_device_wide_team", 1024);
       // (the device QR update shares the rows among the threads as well: its sums run in another
       // order than the host's, so the device solve agrees with the host solve only to round-off;
       // the reference build -DDUST_R_QR_COLUMNS=1 takes one thread per column in the host's order,
@@ -1014,14 +1017,13 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       // the order in which a patch takes its candidates: array (default)
       // or tag (PTAG order, independent of the storage order)
       {
-        // (<dust>/test_canonical_order = resample_tag, hidden; cloud_resample_order = position,
-        // retired: CheckRetiredKeys stops where R runs, else it is ignored)  // retired-compat
+        // (<dust>/test_canonical_order = resample_tag, hidden)
         cloud_resample_tag_order = CanonicalOrder::Parse(
             TestKeyString(pin, "dust", "test_canonical_order", "off")).resample_tag;
       }
-      cloud_resample_m0 = pin->GetOrAddReal("dust", "cloud_resample_m0", -1.0);
+      cloud_resample_m0 = TestKeyReal(pin, "dust", "test_cloud_resample_m0", -1.0);
       if (cloud_resample_m0 > 0.0 && nspecies > 1 && global_variable::my_rank == 0) {
-        std::cout << "# NOTE (dust): cloud_resample_m0 is the root cloud mass of every species "
+        std::cout << "# NOTE (dust): test_cloud_resample_m0 is the root cloud mass of every species "
                   << "(leave it unset for the per-species masses of the initial clouds)" << std::endl;
       }
       // resampling after every regrid.  Default false: no G or R after the regrids, the scheduled
@@ -1127,25 +1129,15 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     is_stratified = false;
   }
   // point particles crossing a shear-periodic x1 face take the shear offset of the
-  // time of their position (<dust>/shear_route_time, default true; 3-D, where the push advects y
-  // with the background shear).  The 3-D clouds keep their own key (cloud_shear_route_time).
+  // time of their position (3-D, where the push advects y with the background shear; hidden
+  // test_shear_route_start = true: the offset of the start of the step, as the 3-D clouds)
   if (is_shearing_box && pmy_pack->pmesh->three_d && cloud_dim != 3 &&
       pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x1] == BoundaryFlag::shear_periodic) {
-    shear_route_point = pin->GetOrAddBoolean("dust", "shear_route_time", true);
-  }
-  // constant azimuthal acceleration on the particles (with the gas's const_accel2 it keeps
-  // a radially boosted 2-D r-z shearing-box equilibrium, see the streaming_linear pgen)
-  const_accel_phi = TestKeyReal(pin, "dust", "test_const_accel_phi", 0.0);
-  if (const_accel_phi != 0.0 &&
-      !(is_shearing_box && !pmy_pack->pmesh->three_d && coupling == DustCoupling::pc2)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-              << std::endl << "<dust>/test_const_accel_phi requires a 2-D r-z shearing box and "
-              << "coupling=pc2" << std::endl;
-    std::exit(EXIT_FAILURE);
+    shear_route_point = !ShearRouteStart(pin, "shear_route_time");
   }
   // point particles in a 3-D shearing box: dc1 / dc2 only (coupling = imex), whose operator is the
-  // kick's own gather and impulse deposit (the stage's u* exchange and deposit remap); PCG and the
-  // adaptive solver need D = G^T, which the shear-collected ghost gather and the remapped ghost
+  // kick's own gather and impulse deposit (the stage's u* exchange and deposit remap); PCG needs
+  // D = G^T, which the shear-collected ghost gather and the remapped ghost
   // deposit do not give
   point_dc_general = pmy_pack->pmesh->three_d && smr_transfer_mode == DustSMRTransfer::none &&
                      !pmy_pack->pmesh->multilevel && coupling == DustCoupling::imex &&
@@ -1154,13 +1146,31 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // hidden <dust>/test_qrho_diag = N (default 0, off): the QRHO_DIAG line every N cycles
   qrho_diag_ = pin->DoesParameterExist("dust", "test_qrho_diag") ?
                pin->GetInteger("dust", "test_qrho_diag") : 0;
-  // hidden <dust>/test_point_dc_opcheck: the operator check of the dc1 / dc2 correction of point
-  // particles (coupling = imex) at every working stage (dust_imex3d_dc.cpp, CloudDcOpCheck*)
-  point_dc_opcheck = pin->DoesParameterExist("dust", "test_point_dc_opcheck") &&
-                     pin->GetBoolean("dust", "test_point_dc_opcheck") &&
-                     smr_transfer_mode == DustSMRTransfer::none && coupling == DustCoupling::imex &&
-                     back_reaction &&
-                     (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2);
+  // the sweep count of the point particles' dc1 / dc2 (SolveCoupledStage), and the check of the
+  // hidden test_dc_nsweeps (read above): N > 0 only where the sweeps take place
+  {
+    const bool dc = drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2;
+    point_dc_sweeps = (dc_nsweeps_test_ > 0) ? dc_nsweeps_test_ :
+                      (drag_solver == DustDragSolver::dc2) ? 2 : 1;
+    const bool sweeps_run = dc && back_reaction && coupling == DustCoupling::imex &&
+                            (UsesRefinableClouds() ? cloud_dc1 : true);
+    if (dc_nsweeps_test_ > 0 && !sweeps_run) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<dust>/test_dc_nsweeps = " << dc_nsweeps_test_ << " has no effect in this "
+                << "run: it needs drag_solver = dc1 "
+                << "or dc2 (drag_solver: " << solver_src_ << "), coupling = imex and "
+                << "back_reaction = true.  Give dust/test_dc_nsweeps=0 (in an -i file, or on the "
+                << "command line when the key is already in the restart file), or the solver"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (dc_nsweeps_test_ > 0 && !UsesRefinableClouds() && global_variable::my_rank == 0) {
+      std::cout << "# NOTE (dust): point particles, drag_solver = "
+                << (drag_solver == DustDragSolver::dc2 ? "dc2" : "dc1") << " with "
+                << dc_nsweeps_key_ << " = " << dc_nsweeps_test_ << ": " << dc_nsweeps_test_
+                << " defect-correction sweep(s) per working stage" << std::endl;
+    }
+  }
   if (drag_solver != DustDragSolver::local && shear_x1 && !point_dc_general && cloud_dim != 3) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
               << std::endl << "Coupled drag solvers require ordinary periodic boundaries; "
@@ -1215,47 +1225,16 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       Kokkos::realloc(cdummy, nmb, 3, nccells3, nccells2, nccells1);
     }
   }
-  // retired-compat: the keys of the retired options, judged now that the
-  // representation, G, R and the coupling are known (dust_input.hpp)
-  {
-    RetiredContext rc;
-    rc.clouds = UsesRefinableClouds();
-    rc.split = rc.clouds && cloud_split_enable;
-    rc.g_on = rc.clouds && cloud_merge;
-    rc.r_on = rc.clouds && cloud_resample;
-    rc.stencil = cloud_merge_stencil;
-    rc.budget = cloud_merge_budget > 0.0;
-    rc.dim = cloud_dim;
-    // the second round's context  // retired-compat
-    rc.merge_by_time = rc.g_on && cloud_merge_by_time;   // retired-compat
-    rc.resample_by_time = rc.r_on && cloud_resample_by_time;   // retired-compat
-    rc.r_device = rc.r_on && cloud_resample_device;   // retired-compat
-    rc.split_resample = rc.clouds && cloud_split_resample;   // retired-compat
-    rc.split_mg = rc.split && cloud_split_velocity == 1;   // retired-compat
-    rc.split_range = rc.split_mg && split_gb_mode == 1;   // retired-compat
-    rc.shear3d = rc.clouds && shear3d;   // retired-compat
-    rc.multirank = global_variable::nranks > 1;   // retired-compat
-    rc.lb_weight = lb_cloud_weight > 0.0;   // retired-compat
-    rc.dc1 = rc.clouds && cloud_dc1;   // retired-compat
-    rc.launch_bounds = DUST_CLOUD_LAUNCH_BOUNDS;   // retired-compat
-    rc.qr_columns = (DUST_R_QR_COLUMNS != 0);   // retired-compat
-    // the analytic gather was read only by streaming_linear (a built-in pgen)  // retired-compat
-#if !USER_PROBLEM_ENABLED
-    rc.streaming_linear = pin->DoesParameterExist("problem", "pgen_name") &&
-                          pin->GetString("problem", "pgen_name") == "streaming_linear";
-#endif
-    CheckRetiredKeys(pin, rc);
-  }
   // the coupled solve of point particles (SolveCoupledStage) runs only with back-reaction and a
   // coupling whose stages reach it (imex): only then its work fields
-  // (solver_ap; solver_r / solver_p for pcg / adaptive) and exchange objects (passive dust gets
-  // none, also with a given pcg / adaptive).  The clouds' dc1 needs none of these
+  // (solver_ap; solver_r / solver_p for pcg) and exchange objects (passive dust gets
+  // none, also with a given pcg).  The clouds' dc1 needs none of these
   // (dust_imex3d_dc.cpp: cloud_dc1, also only with back-reaction)
   const bool point_solve = drag_solver != DustDragSolver::local && !UsesRefinableClouds() &&
       back_reaction && coupling == DustCoupling::imex;
   if (point_solve) {
     Kokkos::realloc(solver_ap, nmb, 3, ncells3, ncells2, ncells1);
-    if (drag_solver == DustDragSolver::pcg || drag_solver == DustDragSolver::adaptive) {
+    if (drag_solver == DustDragSolver::pcg) {
       Kokkos::realloc(solver_r, nmb, 3, ncells3, ncells2, ncells1);
       Kokkos::realloc(solver_p, nmb, 3, ncells3, ncells2, ncells1);
     }
@@ -1335,10 +1314,10 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
     // ghost deposits beyond physical x3 faces: fold back (default) or drop
     int x3mode = 0;
     if (x3_phys) {
-      const std::string xd = pin->GetOrAddString("dust", "x3_ghost_deposit", "fold");
+      const std::string xd = TestKeyString(pin, "dust", "test_x3_ghost_deposit", "fold");
       if (xd != "fold" && xd != "drop") {
         std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                  << "<dust>/x3_ghost_deposit must be fold or drop" << std::endl;
+                  << "<dust>/test_x3_ghost_deposit must be fold or drop" << std::endl;
         std::exit(EXIT_FAILURE);
       }
       x3mode = (xd == "fold") ? 1 : 2;
@@ -1368,9 +1347,9 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       os << "none (" << (back_reaction ? "the coupled solve does not run in this coupling" :
                                          "back_reaction = false: no coupled solve") << ")";
     } else {
-      // (solver_ap, and solver_r / solver_p of pcg / adaptive; 1-element placeholders otherwise)
+      // (solver_ap, and solver_r / solver_p of pcg; 1-element placeholders otherwise)
       const double work = point_solve ? (solver_ap.span() +
-          ((drag_solver == DustDragSolver::pcg || drag_solver == DustDragSolver::adaptive) ?
+          (drag_solver == DustDragSolver::pcg ?
            solver_r.span() + solver_p.span() : 0))*sizeof(Real)*mib : 0.0;
       os << "work fields " << work << " MiB, copy exchange "
          << (pbval_solver_copy != nullptr ? "plain" :
@@ -1407,7 +1386,7 @@ void DustGasDrag::PrintRefinablePreset() const {
   std::ostringstream g, r;
   g << "G " << (cloud_merge ? "on" : "off");
   if (cloud_merge) {
-    g << " (quantum, stage X "  // retired-compat
+    g << " (quantum, stage X "
       << (cloud_merge_stencil ? "on" : "off") << ", alpha " << cloud_merge_alpha;
     if (cloud_dim == 3) g << ", alpha_leaf " << (cloud_merge_alpha_leaf ? "on" : "off");
     g << ", budget beta " << cloud_merge_budget << " kappa " << cloud_merge_budget_kappa << ", "
@@ -1427,7 +1406,7 @@ void DustGasDrag::PrintRefinablePreset() const {
   }
   std::cout << "# DUST_PIC amr_pic = refinable_cloud, refinable_mode = " << mode << std::endl
             << "#   split: moving P1 (" << (cloud_split_enable ? "on" : "off") << "), gather order "
-            << 2 << ", transition " << 2 << "; " << g.str()  // retired-compat (log format)
+            << 2 << ", transition " << 2 << "; " << g.str()
             << std::endl
             << "#   " << r.str() << std::endl;
   if (cloud_split_budget > 0 || cloud_split_resample) {
@@ -1554,7 +1533,7 @@ DustGasDrag::~DustGasDrag() {
                                        : std::string())
               << (cloud_merge ? " coarsen_events=" + std::to_string(cloud_coarsen_events) +
                   " coarsen_in=" + std::to_string(cloud_coarsen_in) +
-                  " coarsen_reject=" + std::to_string(cloud_coarsen_reject) +  // retired-compat
+                  " coarsen_reject=" + std::to_string(cloud_coarsen_reject) +
                   " far_releases=" + std::to_string(cloud_far_release) : std::string())
               // several ranks: the counters are rank 0's, the particles all ranks'
               << " particles=" << ((global_variable::nranks > 1) ? pmy_pack->pmesh->nprtcl_total
@@ -1610,11 +1589,9 @@ DustGasDrag::~DustGasDrag() {
       // indicate internal diagnostic corruption rather than a numerical solver failure.
       return drag_iter_max;
     };
-    const char *name = (drag_solver == DustDragSolver::applya) ? "applya" :
-                       (drag_solver == DustDragSolver::dc1) ? "dc1" :
+    const char *name = (drag_solver == DustDragSolver::dc1) ? "dc1" :
                        (drag_solver == DustDragSolver::dc2) ? "dc2" :
-                       (drag_solver == DustDragSolver::pcg) ? "pcg" :
-                       (drag_solver == DustDragSolver::adaptive) ? "adaptive" : "local";
+                       (drag_solver == DustDragSolver::pcg) ? "pcg" : "local";
     std::cout << std::setprecision(14)
               << "# DUST_SOLVER_SUMMARY mode=" << name
               << " stages=" << solver_stage_count
@@ -1720,9 +1697,9 @@ Real DustGasDrag::DragStep(Driver *pdrive) const {
 
 //----------------------------------------------------------------------------------------
 //! \fn void DustGasDrag::SetDefaultMasses
-//! \brief Default per-particle species/stopping-time/mass initialization: species are
-//! striped over the particle index, and masses are normalized so the total dust mass is
-//! dust_to_gas times the gas mass for a uniform gas of density <problem>/rho0.
+//! \brief Default per-particle species/stopping-time/mass initialization: the slots of a
+//! root cell follow the species table (SlotSpecies), and the mass of a particle of species N
+//! is epsilon_N rho0 V_cell/ppc_N for a uniform gas of density <problem>/rho0.
 //! Problem generators may overwrite PSP/IPTS/IPM after calling this.
 
 void DustGasDrag::SetDefaultMasses(ParameterInput *pin) {
@@ -1730,23 +1707,19 @@ void DustGasDrag::SetDefaultMasses(ParameterInput *pin) {
   int npart = ppar->nprtcl_thispack;
   if (npart == 0) return;
 
-  auto &indcs = pmy_pack->pmesh->mb_indcs;
   auto &mbsize = pmy_pack->pmb->mb_size;
   bool three_d = pmy_pack->pmesh->three_d;
   Real rho0 = pin->GetOrAddReal("problem","rho0",1.0);
-  Real ppc = static_cast<Real>(RootPpc(pin));   // per-species keys: sum of ppc_N
 
   auto &pr = ppar->prtcl_rdata;
   auto &pi = ppar->prtcl_idata;
   auto &taus_ = taus;
   auto gids = pmy_pack->gids;
   int nspec = nspecies;
-  Real d2g = dust_to_gas;
-  // the per-species keys: every run of ppc_total consecutive particles of a block holds
-  // ppc_N of species N (interleaved for equal ppc_N, else in blocks), mass
-  // epsilon_N rho0 V_cell/ppc_N; the legacy striping otherwise
+  // every run of ppc_total consecutive particles of a block holds ppc_N of species N
+  // (interleaved for equal ppc_N, else in blocks), mass epsilon_N rho0 V_cell/ppc_N
   const SpeciesTable &st = Species(pin);
-  if (st.new_init) {
+  {
     if (st.abundance != "epsilon") {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
                 << "the default dust masses need epsilon_N (Z_N needs a stratified problem "
@@ -1776,17 +1749,7 @@ void DustGasDrag::SetDefaultMasses(ParameterInput *pin) {
       pr(IPTS,p) = taus_.d_view(s);
       pr(IPM,p) = mf(s)*vol;
     });
-    return;
   }
-  par_for("dust_masses",DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
-    int m = pi(PGID,p) - gids;
-    Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
-    if (three_d) {vol *= mbsize.d_view(m).dx3;}
-    int s = p % nspec;
-    pi(PSP,p) = s;
-    pr(IPTS,p) = taus_.d_view(s);
-    pr(IPM,p) = d2g*rho0*vol/ppc;
-  });
 }
 
 } // namespace dust

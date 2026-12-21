@@ -55,39 +55,13 @@ ShearingBox::ShearingBox(MeshBlockPack *ppack, ParameterInput *pin) :
     std::exit(EXIT_FAILURE);
   }
   report_timing = dust::TestKeyBool(pin, "shearing_box", "test_report_timing", false);
-  // retired-compat: the one-round collection with the lagged x slope; it acted only
-  // on the collected ghosts (face_levels) of a coarser sender (a refined mesh).  Judged once per
-  // run (several shearing-box objects read the same parameters)
-  static bool sb_retired_checked = false;   // retired-compat
-  if (!sb_retired_checked) {   // retired-compat
-    sb_retired_checked = true;   // retired-compat
-    dust::RetiredKeys rk(pin, "shearing_box", "2026-11-25");   // retired-compat
-    rk.Check("test_pull_lagged_xslope", rk.Has("test_pull_lagged_xslope") &&   // retired-compat
-             !rk.Bool("test_pull_lagged_xslope"),   // retired-compat
-             face_levels && ppack->pmesh->multilevel,   // retired-compat
-             "the one-round collection of the shear-face ghosts with the lagged x slope "   // retired-compat
-             "(<shearing_box>/test_pull_lagged_xslope = true)",   // retired-compat
-             "The shear-face ghosts are collected in rounds with the centered x slope of the "   // retired-compat
-             "current ghosts: drop the key", "false");   // retired-compat
-    rk.Finish();   // retired-compat
-  }
-  // with face_levels, non-periodic x3 needs the physical boundary values of the coarse
-  // arrays for the corners the collected ghost zones leave to them; dust
-  // (u* through the same collection, deposits through the general remap, particle routing by the
-  // face-block table) is covered
-  if (face_levels && ppack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic &&
-      pin->DoesBlockExist("mesh_refinement") &&
-      !pin->GetOrAddBoolean("mesh_refinement", "coarse_physical_bcs", true)) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "3-D shearing box with non-periodic x3 needs "
-              << "<mesh_refinement>/coarse_physical_bcs = true" << std::endl;
-    std::exit(EXIT_FAILURE);
-  }
+  // (with face_levels, non-periodic x3 needs the physical boundary values of the
+  // coarse arrays for the corners the collected ghost zones leave to them:
+  // Hydro::Prolongate sets them always; dust (u* through the same collection, deposits
+  // through the general remap, particle routing by the face-block table) is covered)
 
   BuildBoundaryLists();
-  // MeshRefinement is built after the physics: read its key here
-  CheckSupportedSetup(!pin->DoesParameterExist("mesh_refinement", "coarse_physical_bcs") ||
-                      pin->GetBoolean("mesh_refinement", "coarse_physical_bcs"));
+  CheckSupportedSetup();
 
 #if MPI_PARALLEL_ENABLED
   // create unique communicators for shearing box
@@ -160,11 +134,11 @@ void ShearingBox::BuildBoundaryLists() {
 //! \fn void ShearingBox::CheckSupportedSetup()
 //! \brief Pieces splits a block's x2 rows into at most
 //! three pieces, which needs nx2 >= 2 ng; the coarse arrays (3-D with refinement) have half the
-//! rows and the same ng, so there the fine blocks need nx2 >= 4 ng.  Non-periodic x3 needs the
-//! physical boundary values of the coarse arrays
-//! (<mesh_refinement>/coarse_physical_bcs, on by default).
+//! rows and the same ng, so there the fine blocks need nx2 >= 4 ng.  (Non-periodic x3
+//! needs the physical boundary values of the coarse arrays, which Hydro::Prolongate
+//! always sets.)
 
-void ShearingBox::CheckSupportedSetup(const bool coarse_bcs) const {
+void ShearingBox::CheckSupportedSetup() const {
   Mesh *pm = pmy_pack->pmesh;
   if (pm->mesh_bcs[BoundaryFace::inner_x1] != BoundaryFlag::shear_periodic) return;
   const auto &indcs = pm->mb_indcs;
@@ -181,14 +155,6 @@ void ShearingBox::CheckSupportedSetup(const bool coarse_bcs) const {
               << "Shearing box with mesh refinement: the coarse arrays are sheared too, so "
               << "meshblock/nx2 = " << indcs.nx2 << " must be at least 4*nghost = " << 4*ng << std::endl;
     std::exit(EXIT_FAILURE);
-  }
-  // the coarse arrays get physical boundary values in Hydro::Prolongate
-  if (pm->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic &&
-      !coarse_bcs && global_variable::my_rank == 0) {
-    std::cout << "# WARNING: shearing box with mesh refinement in 3-D and non-periodic x3 "
-              << "without <mesh_refinement>/coarse_physical_bcs (control only): the "
-              << "prolongation next to the x3 faces reads unset coarse cells"
-              << std::endl;
   }
 }
 

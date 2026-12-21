@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include "athena.hpp"
+#include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "eos/eos.hpp"
@@ -33,7 +34,13 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
     coarse_u0("ccons",1,1,1,1,1),
     coarse_w0("cprim",1,1,1,1,1),
     u1("cons1",1,1,1,1,1),
+    u_sts0("u_sts0",1,1,1,1,1),
+    u_sts1("u_sts1",1,1,1,1,1),
+    u_sts2("u_sts2",1,1,1,1,1),
+    u_sts_rhs("u_sts_rhs",1,1,1,1,1),
     uflx("uflx",1,1,1,1,1),
+    wl3d("wl3d",1,1,1,1,1),
+    wr3d("wr3d",1,1,1,1,1),
     fofc("fofc",1,1,1,1),
     utest("utest",1,1,1,1,1),
     pmy_pack(ppack) {
@@ -77,6 +84,16 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
   if (pin->DoesParameterExist("hydro","nu_iso") ||
       pin->DoesParameterExist("hydro","nu_aniso")) {
     pvisc = new Viscosity("hydro", ppack, pin);
+    const bool active = (pvisc->nu_iso != 0.0 || pvisc->nu_aniso != 0.0);
+    has_explicit_viscosity =
+        active && pvisc->mode == parabolic::DiffusionSelection::explicit_only;
+    has_sts_viscosity =
+        active && pvisc->mode == parabolic::DiffusionSelection::sts_only;
+    if (active) {
+      ppack->RegisterParabolicProcess(
+          {"hydro/viscosity", parabolic::ParabolicProcessOwner::hydro,
+           pvisc->mode, &(pvisc->dtnew)});
+    }
   } else {
     pvisc = nullptr;
   }
@@ -85,7 +102,7 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
   if (ppack->pmesh->pmr != nullptr && ppack->pmesh->pmr->prolong_amp_eps > 0.0 &&
       peos->eos_data.is_ideal) {
     std::cout << "### FATAL ERROR in "<< __FILE__ <<" at line " << __LINE__ << std::endl
-              << "<mesh_refinement>/prolong_amplitude_eps requires an isothermal EOS"
+              << "<mesh_refinement>/test_prolong_amplitude_eps requires an isothermal EOS"
               << std::endl;
     std::exit(EXIT_FAILURE);
   }
@@ -96,6 +113,17 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       pin->DoesParameterExist("hydro","alpha_spitzer")) {
     if (peos->eos_data.is_ideal) {
       pcond = new Conduction("hydro", ppack, pin);
+      const bool active =
+          (pcond->alpha_iso != 0.0 || pcond->alpha_aniso != 0.0 || pcond->alpha_spitzer);
+      has_explicit_conduction =
+          active && pcond->mode == parabolic::DiffusionSelection::explicit_only;
+      has_sts_conduction =
+          active && pcond->mode == parabolic::DiffusionSelection::sts_only;
+      if (active) {
+        ppack->RegisterParabolicProcess(
+            {"hydro/conductivity", parabolic::ParabolicProcessOwner::hydro,
+             pcond->mode, &(pcond->dtnew)});
+      }
     } else {
       std::cout << "### FATAL ERROR in "<< __FILE__ <<" at line " << __LINE__ << std::endl
                 << "Thermal conduction in hydro requires ideal gas EOS" << std::endl;
@@ -109,6 +137,8 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
   if (pin->DoesBlockExist("hydro_srcterms")) {
     psrc = new SourceTerms("hydro_srcterms", ppack, pin);
   }
+
+  has_any_sts_diffusion = has_sts_viscosity || has_sts_conduction;
 
   // (3) read time-evolution option [already error checked in driver constructor]
   // Then initialize memory and algorithms for reconstruction and Riemann solvers
@@ -171,7 +201,7 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
     // mesh (the results there stay those of AthenaK; true makes it conservative too)
     if (ppack->pmesh->three_d &&
         ppack->pmesh->mesh_bcs[BoundaryFace::inner_x1] == BoundaryFlag::shear_periodic) {
-      psbox_u->flux_on = pin->GetOrAddBoolean("shearing_box", "flux_correct",
+      psbox_u->flux_on = dust::TestKeyBool(pin, "shearing_box", "test_flux_correct",
                                               ppack->pmesh->multilevel);
     }
   } else {
@@ -181,25 +211,21 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
 
   // for time-evolving problems, continue to construct methods, allocate arrays
   if (evolution_t.compare("stationary") != 0) {
-    // determine if FOFC is enabled
-    use_fofc = pin->GetOrAddBoolean("hydro","fofc",false);
-    // default off: the x2 walk in chunks (flux_walk_teams below) is faster than one team per
-    // face row on a GPU too (the same results); true selects the face-parallel kernel
-    x2_face_parallel = pin->GetOrAddBoolean("hydro","x2_face_parallel", false);
-    // read only when present (the parameter dump of the outputs stays as it was)
-    flux_walk_teams = Kokkos::SpaceAccessibility<Kokkos::HostSpace, DevMemSpace>::accessible ?
-                      0 : 1024;
-    if (pin->DoesParameterExist("hydro", "flux_walk_teams")) {
-      flux_walk_teams = pin->GetInteger("hydro", "flux_walk_teams");
-    }
+    // The split-kernel flux path supports every reconstruction method (DC/PLM/PPM4/
+    // PPMX/WENOZ/TENO) and all Newtonian (Advect/LLF/HLLE/HLLC/Roe) and relativistic
+    // (LLF/HLLE/HLLC SR; LLF/HLLE GR) Riemann solvers.
 
+    // FOFC: the split-kernel main flux kernels extend their face-normal range by one cell
+    // when FOFC is enabled, so the self-contained first-order flux correction
+    // (hydro_fofc.cpp) has the fluxes it needs over the [is-1,ie+2] etc. range.
+    use_fofc = pin->GetOrAddBoolean("hydro","fofc",false);
     // select reconstruction method (default PLM)
     std::string xorder = pin->GetOrAddString("hydro","reconstruct","plm");
     if (xorder.compare("dc") == 0) {
       recon_method = ReconstructionMethod::dc;
     } else if (xorder.compare("plm") == 0) {
       recon_method = ReconstructionMethod::plm;
-      // check that nghost > 2 with PLM+FOFC
+      // check that nghost > 2 with PLM+FOFC (FOFC extends recon by one cell)
       auto &indcs = pmy_pack->pmesh->mb_indcs;
       if (use_fofc && indcs.ng < 3) {
         std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -209,8 +235,9 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       }
     } else if (xorder.compare("ppm4") == 0 ||
                xorder.compare("ppmx") == 0 ||
+               xorder.compare("teno") == 0 ||
                xorder.compare("wenoz") == 0) {
-      // check that nghost > 2
+      // check that nghost > 2 (the +/-2 stencil requires at least 3 ghost zones)
       auto &indcs = pmy_pack->pmesh->mb_indcs;
       if (indcs.ng < 3) {
         std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -218,7 +245,7 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
           << "but <mesh>/nghost=" << indcs.ng << std::endl;
         std::exit(EXIT_FAILURE);
       }
-      // check that nghost > 3 with PPM4(or PPMX or WENOZ)+FOFC
+      // check that nghost > 3 with PPM4(or PPMX or WENOZ or TENO)+FOFC
       if (use_fofc && indcs.ng < 4) {
         std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
           << std::endl << "FOFC and " << xorder << " reconstruction requires at "
@@ -231,6 +258,8 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
         recon_method = ReconstructionMethod::ppmx;
       } else if (xorder.compare("wenoz") == 0) {
         recon_method = ReconstructionMethod::wenoz;
+      } else if (xorder.compare("teno") == 0) {
+        recon_method = ReconstructionMethod::teno;
       }
     } else {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -250,7 +279,6 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
           rsolver_method = Hydro_RSolver::hlle_sr;
         } else if (rsolver.compare("hllc") == 0) {
           rsolver_method = Hydro_RSolver::hllc_sr;
-        // Error for anything else
         } else {
           std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                     << std::endl << "<hydro> rsolver = '" << rsolver
@@ -270,7 +298,6 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
           rsolver_method = Hydro_RSolver::llf_gr;
         } else if (rsolver.compare("hlle") == 0) {
           rsolver_method = Hydro_RSolver::hlle_gr;
-        // Error for anything else
         } else {
           std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                     << std::endl << "<hydro> rsolver = '" << rsolver
@@ -285,13 +312,10 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
 
     // Non-relativistic dynamic solvers
     } else if (evolution_t.compare("dynamic") == 0) {
-      // LLF solver
       if (rsolver.compare("llf") == 0) {
         rsolver_method = Hydro_RSolver::llf;
-      // HLLE solver
       } else if (rsolver.compare("hlle") == 0) {
         rsolver_method = Hydro_RSolver::hlle;
-      // HLLC solver
       } else if (rsolver.compare("hllc") == 0) {
         // ideal gas: HLLC of Toro et al.; isothermal: HLLC_Isothermal (B = 0 limit of
         // the isothermal HLLD of Mignone 2007), see rsolvers/hllc_hyd.hpp
@@ -299,7 +323,6 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       // Roe solver
       } else if (rsolver.compare("roe") == 0) {
         rsolver_method = Hydro_RSolver::roe;
-      // Error for anything else
       } else {
         std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                   << std::endl << "<hydro> rsolver = '" << rsolver << "' not implemented"
@@ -309,7 +332,6 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
 
     // Non-relativistic kinematic solvers
     } else {
-      // Advect solver
       if (rsolver.compare("advect") == 0) {
         rsolver_method = Hydro_RSolver::advect;
       } else {
@@ -328,6 +350,12 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       int ncells2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*(indcs.ng)) : 1;
       int ncells3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*(indcs.ng)) : 1;
       Kokkos::realloc(u1,       nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+      if (has_any_sts_diffusion) {
+        Kokkos::realloc(u_sts0,    nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+        Kokkos::realloc(u_sts1,    nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+        Kokkos::realloc(u_sts2,    nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+        Kokkos::realloc(u_sts_rhs, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+      }
       Kokkos::realloc(uflx.x1f, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
       Kokkos::realloc(uflx.x2f, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
       Kokkos::realloc(uflx.x3f, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
@@ -340,7 +368,14 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       if (use_fofc) {
         Kokkos::realloc(fofc,  nmb, ncells3, ncells2, ncells1);
         Kokkos::realloc(utest, nmb, nhydro, ncells3, ncells2, ncells1);
+        Kokkos::deep_copy(fofc, false);
       }
+
+      // allocate global per-face L/R buffers for the split-kernel flux path.
+      // Indexed by the GLOBAL cell/face index (m,n,k,j,i), so sized to the full
+      // cell range (including ghost zones) in every dimension.
+      Kokkos::realloc(wl3d, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
+      Kokkos::realloc(wr3d, nmb, (nhydro+nscalars), ncells3, ncells2, ncells1);
     }
   }
 }

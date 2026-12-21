@@ -122,6 +122,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
   auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
   auto &w0_ = w0;
   auto &b0_ = b0;
+  // passive scalars: their fluxes follow the replaced mass flux (first-order upwind),
+  // so that a uniform concentration stays uniform
+  const int nmhd_ = nmhd;
+  const int nvars_ = nmhd + nscalars;
 
   // Index bounds
   int il = is-1, iu = ie+1, jl = js, ju = je, kl = ks, ku = ke;
@@ -193,6 +197,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx1(m,IM2,k,j,i) = flux.my;
         flx1(m,IM3,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx1(m,IEN,k,j,i) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx1(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i-1)
+                                                    : w0_(m,n,k,j,i));
+        }
         e3x1_(m,k,j,i) = flux.by;
         e2x1_(m,k,j,i) = flux.bz;
       }
@@ -246,6 +254,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j,i) = flux.my;
         flx2(m,IM1,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j,i) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx2(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j-1,i)
+                                                    : w0_(m,n,k,j,i));
+        }
         e1x2_(m,k,j,i) = flux.by;
         e3x2_(m,k,j,i) = flux.bz;
       }
@@ -299,6 +311,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k,j,i) = flux.my;
         flx3(m,IM2,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k,j,i) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx3(m,n,k,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k-1,j,i)
+                                                    : w0_(m,n,k,j,i));
+        }
         e2x3_(m,k,j,i) = flux.by;
         e1x3_(m,k,j,i) = flux.bz;
       }
@@ -370,6 +386,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx1(m,IM2,k,j,i+1) = flux.my;
         flx1(m,IM3,k,j,i+1) = flux.mz;
         if (eos.is_ideal) {flx1(m,IEN,k,j,i+1) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx1(m,n,k,j,i+1) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                      : w0_(m,n,k,j,i+1));
+        }
         e3x1_(m,k,j,i+1) = flux.by;
         e2x1_(m,k,j,i+1) = flux.bz;
       }
@@ -423,6 +443,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j+1,i) = flux.my;
         flx2(m,IM1,k,j+1,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j+1,i) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx2(m,n,k,j+1,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                      : w0_(m,n,k,j+1,i));
+        }
         e1x2_(m,k,j+1,i) = flux.by;
         e3x2_(m,k,j+1,i) = flux.bz;
       }
@@ -476,6 +500,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k+1,j,i) = flux.my;
         flx3(m,IM2,k+1,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
+        for (int n = nmhd_; n < nvars_; ++n) {  // passive scalars, upwind
+          flx3(m,n,k+1,j,i) = flux.d*((flux.d >= 0.0) ? w0_(m,n,k,j,i)
+                                                      : w0_(m,n,k+1,j,i));
+        }
         e2x3_(m,k+1,j,i) = flux.by;
         e1x3_(m,k+1,j,i) = flux.bz;
       }

@@ -8,13 +8,19 @@
 //! dust_si_unstrat, dust_damping_amr, dusty_wave_amr), keys <problem>/ba_* (named after the
 //! 2-D streaming-instability run BA of Johansen & Youdin 2007, for which they were written):
 //!   ba_f64_snapshots   gas cells and particles in double precision (one rank), every
-//!                      ba_snapshot_dt
+//!                      ba_snapshot_dt (default false; ba_snapshot_dt default 40)
 //!   ba_fields          per-leaf gas and dust fields (mass, momentum, central second velocity
 //!                      moments of the dust), every ba_field_dt; ba_fields_write = false keeps
-//!                      only the particle density distribution
+//!                      only the particle density distribution (default false; ba_field_dt
+//!                      default 1, ba_fields_write default true)
 //!   ba_ppdf            the distribution of the dust density at the particle positions,
-//!                      appended to <basename>.ppdf with every field snapshot
+//!                      appended to <basename>.ppdf with every field snapshot (default false;
+//!                      needs ba_fields); ba_ppdf_nref = cells along x1 of its common
+//!                      reference grid, must divide the root grid (default 128)
 //!   ba_history         mass-weighted dust moments and cloud counters in the user history
+//!                      (default false)
+//! All of them need <problem>/user_hist = true (read here, default false).  The restart
+//! counters rst_ba_snapshot_number and rst_ba_field_number are written by the code itself.
 
 #include <algorithm>
 #include <cmath>
@@ -877,7 +883,7 @@ void HistoryColumns(HistoryData *pdata, Mesh *pm) {
     std::exit(EXIT_FAILURE);
   }
   const char *labels[14] = {"msum", "mvx", "mvz", "mvp", "mvx2", "mvz2", "mvp2",
-      "nsplit", "nlobesplit", "ncoarse", "ncoarsein", "ncoarserej", "nfar_rel",  // retired-compat
+      "nsplit", "nlobesplit", "ncoarse", "ncoarsein", "ncoarserej", "nfar_rel",
       "pcapacity"};
   for (int c=0; c<14; ++c) pdata->label[h+c] = labels[c];
   Real s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0;
@@ -899,7 +905,7 @@ void HistoryColumns(HistoryData *pdata, Mesh *pm) {
   pdata->hdata[h+8] = static_cast<Real>(pd->cloud_lobe_split_count);
   pdata->hdata[h+9] = static_cast<Real>(pd->cloud_coarsen_events);
   pdata->hdata[h+10] = static_cast<Real>(pd->cloud_coarsen_in);
-  pdata->hdata[h+11] = static_cast<Real>(pd->cloud_coarsen_reject);  // retired-compat
+  pdata->hdata[h+11] = static_cast<Real>(pd->cloud_coarsen_reject);
   pdata->hdata[h+12] = static_cast<Real>(pd->cloud_far_release);
   pdata->hdata[h+13] = static_cast<Real>(npart);   // the arrays may hold headroom (in-place split)
   pdata->nhist = h + 14;

@@ -41,6 +41,14 @@
 //! columns in the history) for 3-D root clouds.  <problem>/ba_* adds the 2-D diagnostic
 //! outputs of pgen/dust_amr/dust_snapshots.cpp.
 //!
+//! <problem> keys: etavk (required), rho0 (gas density, default 1), check_equilibrium (write
+//! the errors at the end; default true unless particle_placement = random), two_stream_v
+//! (default 0; x2 velocity added below the midplane) and two_stream_v_upper (above it, default
+//! -two_stream_v), blob_amp (default 0) with blob_x1, blob_x2, blob_r (center and radius of the
+//! disc, required with blob_amp), gas_vx_amp (default 0) with gas_vx_ny (wavelengths along x2,
+//! default 1), dust_ymode_amp (default 0) with dust_ymode_n (wavelengths along x2, default 1),
+//! and the common placement and history keys of pgen/dust_amr/dust_setup.hpp.
+//!
 //! The related problems are separate problem generators in pgen/dust_amr: the unstratified
 //! streaming instability (dust_si_unstrat), the stratified 3-D one (dust_si_strat), and the
 //! drag tests without rotation (dust_damping_amr, dusty_wave_amr).
@@ -91,8 +99,7 @@ void ReadNSHParams(ParameterInput *pin, MeshBlockPack *pmbp,
   qshear = pin->GetReal("shearing_box","qshear");
   etavk  = pin->GetReal("problem","etavk");
   dust_setup::ReadSpecies(pin, pmbp, false, eps, taus);
-  if (pmbp->pdust != nullptr && dust::Species(pin).new_init &&
-      nsh_eps_resolved.size() == eps.size()) {
+  if (pmbp->pdust != nullptr && nsh_eps_resolved.size() == eps.size()) {
     eps = nsh_eps_resolved;
   }
 }
@@ -147,7 +154,7 @@ void ProblemGenerator::DustNSH(ParameterInput *pin, const bool restart) {
   ReadNSHParams(pin, pmbp, omega0, qshear, etavk, eps, taus);
   int nspec = static_cast<int>(eps.size());
   Real ax = 2.0*omega0*etavk;
-  if (dust_active && dust::Species(pin).new_init) nsh_eps_resolved = eps;   // DustNSHErrors
+  if (dust_active) nsh_eps_resolved = eps;   // DustNSHErrors
   dust_setup::CheckRadialForcing(pin, ax);
 
   // equilibrium drift velocities

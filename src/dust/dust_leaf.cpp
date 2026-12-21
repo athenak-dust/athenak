@@ -422,7 +422,7 @@ void DustGasDrag::BuildLeafTraversal() {
 //! holds its center, with the older rule at most one level, and right after a regrid both are
 //! one level coarser until the next split (the only traversal then is the post-regrid check):
 //! Lmin = lev - 1 (overlap) or lev - 2, never below 0 or above cloud_max_level, and 0 when the
-//! split is switched off.  <dust>/cloud_halo_coarser sets the levels instead (test).  need: a
+//! split is switched off.  <dust>/test_cloud_halo_coarser sets the levels instead (test).  need: a
 //! widening found by CheckHaloReach.
 
 void DustGasDrag::HaloReach(const int lev, const std::int64_t need, std::int64_t &reach,

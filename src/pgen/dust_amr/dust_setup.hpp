@@ -15,6 +15,22 @@
 //!     root parents of refinable clouds (<problem>/cloud_root_random), split to the leaves
 //!   - the user history columns common to these problems, and the 3-D drag-test errors
 //!   - the refinement requests of a dynamic mesh (scheduled, or by the dust density)
+//!
+//! The common <problem> keys read here (by the pgens that call these pieces):
+//!   particle_placement  lattice | random point particles (default set by the pgen)
+//!   lattice_sub         3-D lattice: the ppc particles of a cell on an n^3 sub-lattice
+//!                       (ppc = n^3 nspecies) instead of at the cell center (default false)
+//!   random_seed         seed of the random placements (default 1)
+//!   cloud_root_random   root parents over the whole box, split to the leaves as refinable
+//!                       clouds (default true with refinable clouds, else false)
+//!   root_placement      random | lattice | generic: the root parents (default random)
+//!   cloud_seed          root | leaf: parents split from the root level, or each parent a
+//!                       cloud at the level of its leaf (default root)
+//!   dust_moments_hist   mass moments msum, mvx, mvz, mz2 in the user history (default false)
+//!   dust_moments_exact  compensated dust and gas x momenta mvx_c, gpx_c in the history
+//!                       (default false)
+//!   H_p_N | H_p | H_p_min + H_p_max  particle scale heights of stratified dust (read through
+//!                       the species table, src/dust/dust_species.cpp ResolveHp)
 
 #include <cstdint>
 #include <string>
@@ -82,7 +98,7 @@ struct RootPlacement {
   Real dvr[4] = {0.0, 0.0, 0.0, 0.0}, dvi[4] = {0.0, 0.0, 0.0, 0.0};
   // unequal ppc_N: the slots of a root cell in species blocks, every species on its
   // own sub-lattice (sslot, skk: species and index within it of slot k; sppc, snside: per
-  // species); legacy and equal ppc_N: the interleaved layout, species q % nspec
+  // species); equal ppc_N: the interleaved layout, species q % nspec
   bool blocks = false;
   DvceArray1D<int> sslot, skk, sppc, snside;
   // per-species H_p of the Gaussian sampling (empty: the single hp)
@@ -253,10 +269,9 @@ struct DustTest3D {
 
 struct StratDust {
   bool on = false;
-  bool new_keys = false;        // per-species H_p and abundances from the species table
-  std::vector<Real> hp;         // H_p per species (legacy keys: <problem>/dust_hp for all)
-  std::vector<Real> finside;    // new keys: the fraction of each Gaussian in the sampling range
-  std::vector<Real> wnorm;      // new keys: the factor of the weights (redraw: 1/finside)
+  std::vector<Real> hp;         // H_p per species
+  std::vector<Real> finside;    // the fraction of each Gaussian in the sampling range
+  std::vector<Real> wnorm;      // the factor of the weights (redraw: 1/finside)
   bool redraw = false;          // Z with column_normalization = redraw
   bool domain = false;          // Z with column_normalization = domain
   Real mg_box = 0.0;            // domain: the initial gas mass of the box
@@ -295,8 +310,8 @@ struct DustInit {
   StratDust strat;
 };
 
-// the dust species: eps_s from <problem>/eps_N (or <dust>/dust_to_gas over the species), or
-// the new species keys (epsilon_N; Z_N only with allow_z, the caller converts them), and taus_s
+// the dust species: eps_s from the species table (epsilon_N; Z_N only with allow_z, the caller
+// converts them), and taus_s
 bool DustActive(Mesh *pm);
 void ReadSpecies(ParameterInput *pin, MeshBlockPack *pmbp, const bool allow_z,
                  std::vector<Real> &eps, std::vector<Real> &taus);

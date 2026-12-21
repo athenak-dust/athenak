@@ -1,7 +1,7 @@
 # AthenaK input: the multi-species linear streaming instability of Zhu & Yang (2021, MNRAS 501,
 # 467), Table 1, case eps = 2, N_sp = 4: T_s in [0.001, 0.1] (q = -3.5), K_x = K_z = 60;
 # s = 0.1694252 Omega (Table 1: 0.169425), omega_R = 0.415208.  Problem generator
-# streaming_linear_multi (src/pgen/tests/); legacy species keys <dust>/taus_s, <problem>/eps_s.
+# streaming_linear_multi (src/pgen/tests/); species keys <dust>/tau_s_N, epsilon_N, ppc_N.
 #
 # Units Omega = c_s = rho0 = 1, eta v_K = 0.05, so k = K/0.05 = 1200.  The box is ONE wavelength
 # square, so cells per wavelength = mesh/nx1 = mesh/nx2 (override on the command line, e.g.
@@ -11,8 +11,8 @@
 # in code units; each species on its own 2 x 2 sub-lattice per cell with the ZY21 App. A cold start
 # (first- and second-order shifts, <problem>/cold_start = zy21).
 # Scheme: WENO-Z, HLLC, IMEX2+ with IMEX dust coupling (drag solver dc1), CFL 0.225, TSC,
-# compensated particle position update.  tlim = 2 e-folding times.  (The method-paper ZY21 suite
-# of 2026-11-30 used CFL 0.25, drag_solver = local and no compensated push.)
+# compensated particle position update.  tlim = 2 e-folding times.  (An earlier run of this case
+# used CFL 0.25, drag_solver = local and no compensated push.)
 # Diagnostics: user_hist = true projects all eight fields onto the mode (<basename>.user.hst);
 # float64 vtk of hydro_w and dust_total_rho, float64 pbin of all particles.
 
@@ -71,35 +71,40 @@ omega0    = 1.0
 <particles>
 particle_type = dust
 pusher        = imex_dust
-ppc           = 16.0      # 4 per species x 4 species
 
 <dust>
 coupling      = imex
 nspecies      = 4
-taus_1       = 0.0020811388300841895
-taus_2       = 0.00658113883008419
-taus_3       = 0.020811388300841897
-taus_4       = 0.0658113883008419
-dust_to_gas   = 2.0
+tau_s_1      = 0.0020811388300841895
+tau_s_2      = 0.00658113883008419
+tau_s_3      = 0.020811388300841897
+tau_s_4      = 0.0658113883008419
+epsilon_1    = 0.17295098000864953  # dust-to-gas ratio of species N
+epsilon_2    = 0.30755516669543476
+epsilon_3    = 0.5469190203855802
+epsilon_4    = 0.9725748329103354
+epsilon      = 2.0       # total (checked against the sum of epsilon_N)
+ppc_1        = 4         # particles per cell of each species (4 species: 16 per cell)
+ppc_2        = 4
+ppc_3        = 4
+ppc_4        = 4
 back_reaction = true
 deposit       = tsc
-gamma_switch  = false
 dt_cfl        = 0.5
 drag_solver   = dc1
 compensated_push = true
 
 <problem>
 pgen_name  = streaming_linear_multi
-cold_start = zy21
-lattice    = square
+cold_start = zy21                  # Zhu & Yang (2021) complex-amplitude cold start
+lattice    = square                # one square sub-lattice per species
 user_hist  = true
 rho0       = 1.0
-etavk      = 0.05
-eps        = 2.0
-kx         = 1200.0
-kz         = 1200.0
-omega_re   = 0.41520802613104074   # reference only
-growth_s   = 0.169425153293536   # reference only
+etavk      = 0.05                  # eta*v_K (radial forcing a_x = 2*omega0*etavk)
+kx         = 1200.0                # radial wavenumber of the mode
+kz         = 1200.0                # vertical wavenumber of the mode
+# omega_re   = 0.41520802613104074   # reference only
+# growth_s   = 0.169425153293536   # reference only
 drhog_re   = 1.459178214257716e-11
 drhog_im   = -1.553393396474336e-12
 dugx_re    = -9.863572304268554e-09
@@ -108,8 +113,7 @@ dugp_re    = 1.2305238053278531e-08
 dugp_im    = 5.021993016339991e-09
 dugz_re    = 9.863564979771972e-09
 dugz_im    = -7.932963669487336e-09
-# species 1: T_s = 0.00208114, eps_1 = 0.172951
-eps_1        = 0.17295098000864953
+# species 1: T_s = 0.00208114, epsilon_1 = 0.172951
 drhop_re_1   = -1.5717073409200976e-08
 drhop_im_1   = -1.2973505141005694e-08
 dvpx_re_1   = -9.799952233173898e-09
@@ -118,8 +122,7 @@ dvpp_re_1   = 1.2316679322520957e-08
 dvpp_im_1   = 4.998179143044706e-09
 dvpz_re_1   = 9.85121545641867e-09
 dvpz_im_1   = -7.94117453623325e-09
-# species 2: T_s = 0.00658114, eps_2 = 0.307555
-eps_2        = 0.30755516669543476
+# species 2: T_s = 0.00658114, epsilon_2 = 0.307555
 drhop_re_2   = -1.1100481087951503e-07
 drhop_im_2   = -1.1975654418020808e-07
 dvpx_re_2   = -9.671613620513751e-09
@@ -128,8 +131,7 @@ dvpp_re_2   = 1.2334962146085316e-08
 dvpp_im_2   = 4.961125000070433e-09
 dvpz_re_2   = 9.833933820007425e-09
 dvpz_im_2   = -7.947200200122751e-09
-# species 3: T_s = 0.0208114, eps_3 = 0.546919
-eps_3        = 0.5469190203855802
+# species 3: T_s = 0.0208114, epsilon_3 = 0.546919
 drhop_re_3   = 1.2775453503515382e-06
 drhop_im_3   = -3.7371402221267653e-07
 dvpx_re_3   = -9.352838651906711e-09
@@ -138,8 +140,7 @@ dvpp_re_3   = 1.2337024375454879e-08
 dvpp_im_3   = 4.975119978906275e-09
 dvpz_re_3   = 9.863607586106809e-09
 dvpz_im_3   = -7.861554873901103e-09
-# species 4: T_s = 0.0658114, eps_4 = 0.972575
-eps_4        = 0.9725748329103354
+# species 4: T_s = 0.0658114, epsilon_4 = 0.972575
 drhop_re_4   = 8.491765339371774e-07
 drhop_im_4   = 5.064440715338904e-07
 dvpx_re_4   = -9.211875411219918e-09

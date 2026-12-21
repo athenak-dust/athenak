@@ -15,6 +15,7 @@
 #include <string>
 
 #include "athena.hpp"
+#include "diffusion/sts_types.hpp"
 #include "parameter_input.hpp"
 #include "tasklist/task_list.hpp"
 #include "bvals/bvals.hpp"
@@ -98,30 +99,28 @@ class Hydro {
 
   // following only used for time-evolving flow
   DvceArray5D<Real> u1;       // conserved variables at intermediate step
+  DvceArray5D<Real> u_sts0;   // conserved variables at start of STS sweep
+  DvceArray5D<Real> u_sts1;   // previous STS stage state
+  DvceArray5D<Real> u_sts2;   // second previous STS stage state
+  DvceArray5D<Real> u_sts_rhs;  // cached first-stage RKL2 operator contribution
   DvceFaceFld5D<Real> uflx;   // fluxes of conserved quantities on cell faces
   Real dtnew;
+
+  bool has_explicit_viscosity = false;
+  bool has_explicit_conduction = false;
+  bool has_sts_viscosity = false;
+  bool has_sts_conduction = false;
+  bool has_any_sts_diffusion = false;
+
+  // Global per-face L/R primitive buffers of the split-kernel flux path, shaped
+  // (nmb, nhydro+nscalars, ncells3, ncells2, ncells1) and indexed by the global cell/face
+  // index (m,n,k,j,i); reused for the three directions in turn (see reconstruct/recon.hpp).
+  DvceArray5D<Real> wl3d;
+  DvceArray5D<Real> wr3d;
 
   // following used for FOFC
   DvceArray4D<bool> fofc;  // flag for each cell to indicate if FOFC is needed
   bool use_fofc = false;   // flag to enable FOFC
-  // x2 fluxes: one team per row of faces (m, k, j), which reconstructs the two rows next to
-  // the face itself, instead of one team per (m, k) that walks j and reuses the left states
-  // (on a GPU the unchunked walk left most of the device idle with few blocks; the chunked walk,
-  // flux_walk_teams, is faster again, so this is off by default)
-  bool x2_face_parallel = false;
-  // x2 and x3 flux walks (one team per row of cells walks the faces of the direction): with
-  // few MeshBlocks per rank there are too few rows for a GPU, so the faces of a row are split
-  // into chunks until about flux_walk_teams teams exist (<hydro>/flux_walk_teams, read only
-  // when present; default 1024 on device builds, 0 = one chunk per row on host builds).  Each
-  // chunk reconstructs the cell before its first face once more: the results do not depend on it
-  int flux_walk_teams = 0;
-  int WalkChunks(int nmb, int nrows, int nfaces) const {
-    if (flux_walk_teams <= 0 || nfaces < 16) return 1;
-    const int64_t nouter = static_cast<int64_t>(nmb)*nrows;
-    const int64_t n = (flux_walk_teams + nouter - 1)/nouter;
-    // at most 2^15 chunks: the chunk ends c nf/nch are formed in 32 bits with c r < nch^2 < 2^30
-    return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>({n, nfaces/8, 32768})));
-  }
 #ifdef ATHENAK_HYDRO_FLUX_PROBE
   // diagnostic: x1 face states and fluxes of MeshBlock 0, row (ks,js),
   // written to flux_probe.txt for every stage of the first probe_ncycle cycles
@@ -138,6 +137,7 @@ class Hydro {
   void AssembleHydroTasks(std::map<std::string, std::shared_ptr<TaskList>> tl);
   // ...in "before_stagen_tl" list
   TaskStatus InitRecv(Driver *d, int stage);
+  TaskStatus InitRecvParabolic(Driver *d, int stage);
   // ...in "stagen_tl" list
   TaskStatus CopyCons(Driver *d, int stage);
   TaskStatus Fluxes(Driver *d, int stage);
@@ -156,6 +156,10 @@ class Hydro {
   TaskStatus Prolongate(Driver* pdrive, int stage);
   TaskStatus ConToPrim(Driver *d, int stage);
   TaskStatus NewTimeStep(Driver *d, int stage);
+  TaskStatus ClearSTSFlux(Driver *d, int stage);
+  TaskStatus STSFluxes(Driver *d, int stage);
+  TaskStatus STSUpdate(Driver *d, int stage);
+  TaskStatus STSRefreshTimeStep(Driver *d, int stage);
   // ...in "after_stagen_tl" list
   TaskStatus ClearSend(Driver *d, int stage);
   TaskStatus ClearRecv(Driver *d, int stage);  // also in Driver::Initialize
@@ -168,6 +172,7 @@ class Hydro {
   void FOFC(Driver *d, int stage);
 
  private:
+  void AddSelectedDiffusionFluxes(parabolic::DiffusionSelection selection);
   MeshBlockPack* pmy_pack;  // ptr to MeshBlockPack containing this Hydro
 };
 

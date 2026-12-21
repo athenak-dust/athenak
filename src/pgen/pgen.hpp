@@ -61,7 +61,7 @@ class ProblemGenerator {
   // called by the driver at the start of every cycle, before the integrator
   UserWorkInLoopFnPtr user_work_in_loop_func=nullptr;
   // true if user_work_in_loop_func never changes particle positions, masses, levels
-  // or anchors (then <gravity>/kdk_reuse may keep the dust field across it)
+  // or anchors (then <gravity>/test_kdk_reuse may keep the dust field across it)
   bool user_work_keeps_particles=false;
   // with self-gravity: call user_work_in_loop_func after the integrator, before the closing
   // gravity solve, instead of at the start of the next cycle (default false)
@@ -73,6 +73,7 @@ class ProblemGenerator {
   void AlfvenWave(ParameterInput *pin, const bool restart);
   void BondiAccretion(ParameterInput *pin, const bool restart);
   void CShock(ParameterInput *pin, const bool restart);
+  void DivBAMR(ParameterInput *pin, const bool restart);
   void Diffusion(ParameterInput *pin, const bool restart);
   void DustDamping(ParameterInput *pin, const bool restart);
   void DustNSH(ParameterInput *pin, const bool restart);
@@ -102,6 +103,9 @@ class ProblemGenerator {
   void RadiationBeam(ParameterInput *pin, const bool restart);
   void Z4cBoostedPuncture(ParameterInput *pin, const bool restart);
   void Z4cLinearWave(ParameterInput *pin, const bool restart);
+  void SelfGravity(ParameterInput *pin, const bool restart);
+  void BinaryGravity(ParameterInput *pin, const bool restart);
+  void BECollapse(ParameterInput *pin, const bool restart);
 
   // predefined problem generator functions for unit tests
   void EOSCompose(ParameterInput *pin, const bool restart);

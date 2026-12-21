@@ -153,7 +153,7 @@ class ShearingBox {
   TaskStatus ClearSend();
   // the lists of x1-face MeshBlocks and the MPI requests, again after a regrid
   void BuildBoundaryLists();
-  void CheckSupportedSetup(const bool coarse_bcs) const;   // block widths, x3 boundaries
+  void CheckSupportedSetup() const;   // block widths, x3 boundaries
   // function to find target MB offset by shear.  Returns GID and rank
   void FindTargetMB(const int igid, const int jshift, int &gid, int &rank);
   // function to find index in x1bndry array of MB with input GID

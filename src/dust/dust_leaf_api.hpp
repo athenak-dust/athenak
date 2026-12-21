@@ -267,10 +267,19 @@ void CloudFieldAdd(const DvceArray5D<Real> &f, const int c, const int, const int
   DepositAdd(&f(b,c,k,j,i), v);
 }
 
+// static (internal linkage, one copy per file): this free function template holds a KOKKOS_LAMBDA and
+// is instantiated with the same arguments in several files (dust_science.cpp, dust_cloud3d.cpp).
+// nvcc 12.9 keeps the host-side copy / delete pointers of an extended lambda in per-file statics,
+// while with external linkage the Kokkos::parallel_for taking the lambda is a weak symbol shared by
+// all files: the copy the linker kept read the other file's pointer, still null before that file's
+// first call (GPU SIGSEGV at the first phst output of a 3-D cloud run).  Free function templates in
+// headers that hold a KOKKOS_LAMBDA stay static (Linux host compilers; an MSVC host would need
+// external linkage and one explicitly instantiated definition instead).
 template <class LTT, bool kSkipW0, class F, class CF>
-void CloudFieldDepositT(const std::string &label, const LTT &lt, const DvceArray2D<Real> &pr,
-                        const DvceArray2D<int> &pi, const int np, const int species,
-                        const bool skip_m0, const int nc, const F &f, const CF &codef) {
+static void CloudFieldDepositT(const std::string &label, const LTT &lt,
+                               const DvceArray2D<Real> &pr, const DvceArray2D<int> &pi,
+                               const int np, const int species, const bool skip_m0,
+                               const int nc, const F &f, const CF &codef) {
   using A = LeafApi<LTT>;
   const LTT ltc = lt;
   auto ff = f;

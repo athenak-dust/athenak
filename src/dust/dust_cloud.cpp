@@ -69,7 +69,7 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
 
   // test option: levels a cloud may be coarser than the block of its center, for the
   // reach of the halo (-1: from the split rule); the per-cycle check widens it where needed
-  cloud_halo_coarser = pin->GetOrAddInteger("dust", "cloud_halo_coarser", -1);
+  cloud_halo_coarser = TestKeyInt(pin, "dust", "test_cloud_halo_coarser", -1);
   // (the halo exchanges only the cells of each halo block that this rank's clouds can reach:
   // always, cloud_halo_strips retired)
   // every cloud_sort_interval cycles (0: never) the particle arrays are reordered
@@ -84,14 +84,10 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
   // unaffected.  (Restart files carry the value of the run that wrote them.)
   {
     const bool prod = coupling == DustCoupling::pc2;
-    // (retired-compat: an input of the old code with cloud_merge_exact_ts = false, without effect
-    // with G off, had sort interval 0 by default here: kept)
-    const bool exact_false = pin->DoesParameterExist("dust", "cloud_merge_exact_ts") &&
-                             !pin->GetBoolean("dust", "cloud_merge_exact_ts");   // retired-compat
     const bool sortdef = prod && cloud_dim != 3 &&
-                         (!cloud_resample || cloud_resample_device) && !exact_false &&
+                         (!cloud_resample || cloud_resample_device) &&
                          stopping_time_mode == DustStoppingTimeMode::species_fixed;
-    cloud_sort_interval = pin->GetOrAddInteger("dust", "cloud_sort_interval",
+    cloud_sort_interval = TestKeyInt(pin, "dust", "test_cloud_sort_interval",
                                                cloud_dim == 3 ? 8 : (sortdef ? 64 : 0));
   }
   {
@@ -103,15 +99,11 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
     // (IMEX included; keys (block, k, j, i)); 0 turns it off
     {
       const bool prod = coupling == DustCoupling::pc2;
-      cloud_order_interval = pin->GetOrAddInteger("dust", "cloud_order_interval",
+      cloud_order_interval = TestKeyInt(pin, "dust", "test_cloud_order_interval",
                                                   (prod || cloud_dim == 3) ? 8 : 0);
     }
     // (the kernels keep the index when the migration of a stage leaves fewer particles than it
     // holds, skipping its slots past the end: always, cloud_order_keep retired)
-    // (hidden test key, dust.hpp; once given it stays in the restart header: -1 removes it)
-    if (pin->DoesParameterExist("dust", "test_cloud_ord_budget")) {
-      test_cloud_ord_budget = pin->GetInteger("dust", "test_cloud_ord_budget");
-    }
   }
   if (nlev_mesh < 0 || nvirt < 0 || nlev > CloudGeometry::kCloudLevelMask) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -136,21 +128,8 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
   t.root_dx2 = (t.x2max - t.x2min)/static_cast<Real>(t.ncoarse2);
   t.fine_dx1 = t.root_dx1/static_cast<Real>(1 << nlev);
   t.fine_dx2 = t.root_dx2/static_cast<Real>(1 << nlev);
-  // By default the clouds follow the mesh down to its finest level.  <dust>/test_cloud_max_level
-  // (hidden, tests only; 0 keeps every cloud at root size): above it the clouds neither split
-  // nor change size.  Neither key is ever added to the parameters as a default.  The old key
-  // cloud_max_level was added with the run's level count as its default (it is in many restart
-  // files): it is ignored.
+  // By default the clouds follow the mesh down to its finest level.
   t.cloud_max_level = nlev;
-  const bool test_cap = pin->DoesParameterExist("dust", "test_cloud_max_level");
-  if (test_cap) {
-    t.cloud_max_level = pin->GetInteger("dust", "test_cloud_max_level");
-  }
-  if (pin->DoesParameterExist("dust", "cloud_max_level") && global_variable::my_rank == 0) {
-    std::cout << "# NOTE (dust): <dust>/cloud_max_level = "
-              << pin->GetString("dust", "cloud_max_level") << " is ignored (an old key; the "
-              << "level cap of the split is <dust>/cloud_split_max_level)" << std::endl;
-  }
   // <dust>/cloud_split_max_level = L (unset or negative: no limit): the clouds split up to level
   // L; above it they keep the mass of level L while their kernel follows the mesh (the cloud
   // instant switch, CloudInstantSwitch); R caps them as level-L clouds, G stops at level L.
@@ -158,12 +137,6 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
   if (pin->DoesParameterExist("dust", "cloud_split_max_level")) {
     const int lcap = pin->GetInteger("dust", "cloud_split_max_level");
     if (lcap >= 0) {
-      if (test_cap) {
-        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                  << "<dust>/cloud_split_max_level and the test control "
-                  << "<dust>/test_cloud_max_level exclude each other" << std::endl;
-        std::exit(EXIT_FAILURE);
-      }
       cloud_split_max_level = lcap;
       t.cloud_max_level = std::min(nlev, lcap);
       // R: a cloud above L has the cap of level L, eta_L m0 / 2^(d L) (the table is built)
@@ -279,7 +252,7 @@ void DustGasDrag::BuildRefinableCloudTransfer(ParameterInput *pin) {
               << ", actual leaves, finest level "
               << t.nfine1 << "x" << t.nfine2 << ", split slack=" << cloud_split_slack
               << ", max cloud level=" << t.cloud_max_level
-              << ", gather order=" << 2  // retired-compat
+              << ", gather order=" << 2
               << ", P1 transition clouds (mode 2)"
               << ", moving P1 split without merging"
               << (cloud_split_buffer > 0 ? ", dust split buffer " +
@@ -615,7 +588,7 @@ template void DustGasDrag::FrameToBlockT<LeafTraversal3D>(const LeafTraversal3D 
 TaskStatus DustGasDrag::RefineClouds(Driver *pdrive, int stage) {
   if (lb_log_interval > 0 && pmy_pack->pmesh->ncycle % lb_log_interval == 0) LogRankClouds();
   if (smr_transfer_mode != DustSMRTransfer::refinable_cloud) {
-    // point particles: the cell sort of <dust>/point_sort_interval (after the x3 outflow removal
+    // point particles: the cell sort of <dust>/test_point_sort_interval (after the x3 outflow removal
     // of this cycle, before every gather and deposit; no send list is pending here)
     if (point_sort_interval > 0 && pmy_pack->pmesh->ncycle % point_sort_interval == 0) {
       Kokkos::fence();
@@ -1119,7 +1092,7 @@ void DustGasDrag::DepositTriggerDensityCapped3D(DvceArray5D<Real> &f) {
 //! cloud whatever its phase and the particle basis stays P1 while the lattice drifts
 //! through the split surface.  Nothing is ever merged: every particle keeps its own
 //! attributes, so independent streams and stopping times are preserved.  Kokkos on every
-//! backend (SplitCloudsP1DeviceT, dust_cloud_device.cpp); the host split was retired.  // retired-compat
+//! backend (SplitCloudsP1DeviceT, dust_cloud_device.cpp); the host split was retired.
 
 int DustGasDrag::SplitCloudsP1() {
   // (mesh_gradient, several ranks) the supports within the halo before the moments' deposit,
@@ -1138,7 +1111,7 @@ int DustGasDrag::SplitCloudsP1() {
 //!  (2) plain level-(L+1) pieces are merged by the quantum pass (MergeQuantumT,
 //!      dust_cloud_device.cpp).
 //! Mass and momentum are conserved exactly.  Kokkos on every backend; the host merge and the
-//! 2-D tent pass were retired.  // retired-compat
+//! 2-D tent pass were retired.
 int DustGasDrag::MergeClouds() {
   ++gravity_mass_epoch;   // G changes the deposited mass (no reuse of the gravity field)
   return cloud_dim == 3 ? MergeQuantumT(leaf_traversal3d) : MergeQuantumT(leaf_traversal);

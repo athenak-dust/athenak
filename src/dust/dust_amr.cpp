@@ -231,6 +231,7 @@ void SetupDensityTrigger(ParameterInput *pin) {
   trig_.rho_refine = pin->GetReal("dust", "amr_rho_refine");
   trig_.rho_derefine = pin->GetReal("dust", "amr_rho_derefine");
   trig_.buffer = pin->GetOrAddInteger("dust", "amr_rho_buffer", 2);
+  Real unit_scale = 1.0;   // roche: the thresholds (also amr_rho_refine_levels) in Roche densities
   {
     const std::string un = pin->GetOrAddString("dust", "amr_rho_units", "code");
     if (un != "mean" && un != "code" && un != "roche")
@@ -245,6 +246,7 @@ void SetupDensityTrigger(ParameterInput *pin) {
         fatal("Roche-density refinement requires finite positive Omega and four_pi_G");
       const Real roche=9*omega*omega/fourpig;
       if (!std::isfinite(roche) || roche<=0) fatal("nonfinite Roche density");
+      unit_scale = roche;
       trig_.rho_refine*=roche;
       trig_.rho_derefine*=roche;
       if (!std::isfinite(trig_.rho_refine) || !std::isfinite(trig_.rho_derefine))
@@ -266,6 +268,11 @@ void SetupDensityTrigger(ParameterInput *pin) {
       if (!ParseRealList(lv, trig_.refine_levels)) {
         fatal("<dust>/amr_rho_refine_levels = '" + lv + "' must be a list of numbers");
       }
+      // in the units of amr_rho_refine (amr_rho_units = roche: scaled as it is)
+      for (auto &x : trig_.refine_levels) {
+        x *= unit_scale;
+        if (!std::isfinite(x)) fatal("Roche-scaled amr_rho_refine_levels overflow code density");
+      }
       const int nl = pin->GetOrAddInteger("mesh_refinement", "num_levels", 1) - 1;
       if (static_cast<int>(trig_.refine_levels.size()) < nl) {
         fatal("<dust>/amr_rho_refine_levels needs one threshold per refinement level (num_levels - 1)");
@@ -280,10 +287,10 @@ void SetupDensityTrigger(ParameterInput *pin) {
       }
     }
   }
-  trig_.device = pin->GetOrAddBoolean("dust", "amr_rho_device", true);
+  // (hidden test_amr_rho_device = false: the host path of the trigger, 2-D)
+  trig_.device = TestKeyBool(pin, "dust", "test_amr_rho_device", true);
   // (the shear-periodic x1 faces follow the 2:1 rule of all other neighbors: the mesh
-  // refinement's MeshRefinement::ShearFaceLevelLimit, always on; <dust>/amr_shear_face_limit
-  // retired, CheckRetiredKeys)
+  // refinement's MeshRefinement::ShearFaceLevelLimit, always on)
   if (!(trig_.rho_derefine >= 0.0 && trig_.rho_derefine < trig_.rho_refine) || trig_.buffer < 0) {
     fatal("amr_density_trigger needs 0 <= amr_rho_derefine < amr_rho_refine and amr_rho_buffer >= 0");
   }
@@ -728,7 +735,7 @@ void TriggerBlocks3D(MeshBlockPack *pmbp, const Real mtot, const int npass, std:
 }
 
 // 2-D: the block values q (amr_rho_buffer cells) and q2 (2 amr_rho_buffer cells, npass = 2, blocks
-// above the root; else 0), on the device (default) or on the host (amr_rho_device = false, and
+// above the root; else 0), on the device (default) or on the host (test_amr_rho_device = false, and
 // with instant_switch), the covered areas checked block by block
 void TriggerBlocks2D(MeshBlockPack *pmbp, const Real mtot, const int npass, TrigLaps &lap,
                      std::vector<Real> &qv, std::vector<Real> &q2v) {

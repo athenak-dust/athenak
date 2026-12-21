@@ -56,8 +56,8 @@ rsolver         = hlle         # Riemann-solver to be used
 iso_sound_speed = 1.0          # isothermal sound speed
 
 <problem>
-band_n = 4
-band1_t0 = 0.0
+band_n = 4             # scheduled refinement bands: blocks centered inside go to bandK_level (default 1)
+band1_t0 = 0.0         # band K active from bandK_t0 to bandK_t1, inside the x1, x2, x3 limits
 band1_t1 = 2.0
 band1_x1min = -1.0
 band1_x1max = 0.0

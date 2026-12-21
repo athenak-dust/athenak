@@ -90,13 +90,12 @@ struct CloudPC2Push<LeafTraversal> {   // 2-D r-z: azimuth = IPVZ, no y drift, n
   }
   KOKKOS_INLINE_FUNCTION
   static void Kick(const Real h, const Real aa, Real r[3], const Real xh[3], const bool is_sbox,
-                   const bool, const Real qshear, const Real omega0, const Real aphi, Real vh[3]) {
+                   const bool, const Real qshear, const Real omega0, Real vh[3]) {
     (void)xh;
     if (is_sbox) {
       const Real cxz = 2.0*h*omega0;
       const Real czx = h*(2.0-qshear)*omega0;
       const Real det = aa*aa + cxz*czx;
-      if (aphi != 0.0) r[2] += h*aphi;
       vh[0] = (aa*r[0] + cxz*r[2])/det;
       vh[2] = (aa*r[2] - czx*r[0])/det;
       vh[1] = r[1]/aa;
@@ -136,8 +135,7 @@ struct CloudPC2Push<LeafTraversal3D> {   // 3-D: shearing box x-y, vertical grav
   }
   KOKKOS_INLINE_FUNCTION
   static void Kick(const Real h, const Real aa, Real r[3], const Real xh[3], const bool is_sbox,
-                   const bool is_strat, const Real qshear_, const Real omega0_, const Real,
-                   Real vh[3]) {
+                   const bool is_strat, const Real qshear_, const Real omega0_, Real vh[3]) {
     if (is_sbox) {
       const Real cxy = 2.0*h*omega0_;
       const Real cyx = h*(2.0-qshear_)*omega0_;
@@ -340,7 +338,7 @@ void DustGasDrag::CheckClouds3D() {
   if (cloud_resample && !cloud_resample_device) {
     bad.push_back("resampling other than the device solve (no host solve)");
   }
-  // (physical x3 faces: the supports fold back at the faces; x3_ghost_deposit = drop
+  // (physical x3 faces: the supports fold back at the faces; test_x3_ghost_deposit = drop
   // is refused by the constructor)
   if (pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::periodic &&
       pmy_pack->pmesh->mesh_bcs[BoundaryFace::inner_x3] != BoundaryFlag::reflect &&
@@ -1242,6 +1240,9 @@ int DustGasDrag::SplitCloudsP1DeviceT(const LTT &lt_in) {
       if (zmir && x3bc == 1) {   // a reflecting face: the velocity mirrored too
         prv(IPVZ,s) = -prv(IPVZ,s); prv(IPVZ1,s) = -prv(IPVZ1,s);
       }
+      if (A::kDim == 3 && zmir && nrdata > IPCZ1) {   // compensated_push: mirrored low parts
+        prv(IPCZ,s) = -prv(IPCZ,s); prv(IPCZ1,s) = -prv(IPCZ1,s);
+      }
       // mesh_gradient: v += G (piece centroid - parent centroid); a piece mirrored at a reflecting
       // x3 face gets -(G d)_z, its v_z reversed with the rest (the wall impulse: the pieces'
       // normal momentum is then not the parent's, as with An)
@@ -1473,7 +1474,7 @@ void DustGasDrag::CloudAdvanceT(const LTT &lt) {
   const Real dt = pmy_pack->pmesh->dt;
   const bool br = back_reaction;
   const bool is_sbox = is_shearing_box, is_strat = is_stratified;
-  const Real qshear_ = qshear, omega0_ = omega0, aphi = const_accel_phi;
+  const Real qshear_ = qshear, omega0_ = omega0;
   const bool comp = compensated_push;
   auto &dmom_ = dmom;
   if constexpr (A::kDim == 3) {
@@ -1511,7 +1512,7 @@ void DustGasDrag::CloudAdvanceT(const LTT &lt) {
     const Real aa = 1.0 + lambda;
     Real r[3] = {v0[0] + lambda*ug[0], v0[1] + lambda*ug[1], v0[2] + lambda*ug[2]};
     Real vh[3];
-    PU::Kick(h, aa, r, xh, is_sbox, is_strat, qshear_, omega0_, aphi, vh);
+    PU::Kick(h, aa, r, xh, is_sbox, is_strat, qshear_, omega0_, vh);
     pr(IPVX,p) = 2.0*vh[0] - v0[0];
     pr(IPVY,p) = 2.0*vh[1] - v0[1];
     pr(IPVZ,p) = 2.0*vh[2] - v0[2];

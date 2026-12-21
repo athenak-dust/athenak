@@ -5,7 +5,7 @@
 //========================================================================================
 //! \file dust_cloud_device.cpp
 //! \brief Device (Kokkos) implementation of the moving-particle P1 split of refinable
-//! clouds (the only one since the host split was retired) and of the merge pass  // retired-compat
+//! clouds (the only one since the host split was retired) and of the merge pass
 //! G.  Flag and count the pieces per particle, exclusive scans for the slots and the new tags,
 //! then one fill kernel.  The particle order: kept particles in their order, then the pieces of
 //! the flagged particles in theirs.
@@ -274,6 +274,7 @@ struct GDim<LeafTraversal3D> {
           prn(IPM,s) = pr(IPM,p)*a[ja].frac*b[jb].frac*cc[jc].frac;
           pin(PLEV,s) = lev;
           if (zmir && lt.x3bc == 1) {prn(IPVZ,s) = -prn(IPVZ,s); prn(IPVZ1,s) = -prn(IPVZ1,s);}
+          if (zmir && nrdata > IPCZ1) {prn(IPCZ,s) = -prn(IPCZ,s); prn(IPCZ1,s) = -prn(IPCZ1,s);}
           const int leaf = lt.LeafOwner(cx, cy, cz, lt.Anchor(pin(PGID,s)));
           const int blk = (leaf < 0) ? lt.Anchor(pin(PGID,s)) : leaf/ncell123;
           pin(PGID,s) = gids + ((blk < lt.nmb) ? blk : lt.Anchor(pin(PGID,s)));
@@ -372,10 +373,10 @@ struct KeyCSR {
 // synchronize the device; thrust's sort allocated its own storage in every call) made the first
 // sparse version slower than the dense tables.  Released at Kokkos::finalize.
 // Slots: KeyCSR 0 pieces, 3 q-stage walk (1 and 2 held the level-L and lobed clouds of the tent
-// pass, retired).  A slot is rebuilt only after the tables built in it are out of  // retired-compat
+// pass, retired).  A slot is rebuilt only after the tables built in it are out of
 // use (kernels on the one stream run in order).
 struct KeyScratch {
-  static constexpr int kSlots = 4;  // retired-compat
+  static constexpr int kSlots = 4;
   DvceArray1D<int> pos, uidx, list[kSlots], start[kSlots];
   DvceArray1D<std::int64_t> comp, ukey[kSlots], skey;   // skey: SortParticles
   DvceArray1D<char> sort_tmp;
@@ -895,7 +896,7 @@ bool CompactMergedT(particles::Particles *ppar, const DvceArray2D<Real> &nr,
 // the rule's arithmetic lives: stage X (9 or 27 members; 3-D: no family across a shear-periodic
 // x1 face or a physical x3 face), the walk's keys (Morton order of 4^d sub-cells), the walk
 // (bounding boxes per direction; 3-D: cloud_merge_alpha_leaf), the accumulation and the new
-// clouds' state (the 2-D X budget, X protection and position order were retired).  // retired-compat
+// clouds' state (the 2-D X budget, X protection and position order were retired).
 // The counters of a level (qc) have one layout: 0 X families, 1 their mass, 2 G groups, 3 their
 // pieces, 4 their mass, 5 deferred pieces, 6 residual pieces (the 2-D pass's X energy / variance
 // and dK / dS sums were never reported anywhere and are gone).
@@ -1105,7 +1106,7 @@ struct GKern<LeafTraversal> {
   // the walk's cell list (the pieces of a sub-cell in particle order)
   static void WalkCSR(const DustGasDrag *, const GLevel<LT> &g, const int nsp,
                       const DvceArray1D<std::int64_t> &kq, KeyCSR &qsc) {
-    BuildKeyCSR(kq, SpeciesKeyBound(nsp, g.ncl, 4), 3, qsc);  // retired-compat
+    BuildKeyCSR(kq, SpeciesKeyBound(nsp, g.ncl, 4), 3, qsc);
   }
 
   // the cell walk: the pieces of a level-L merge cell, sub-cell by sub-cell in the rotated Morton
@@ -1463,7 +1464,7 @@ struct GKern<LeafTraversal3D> {
   }
   static void WalkCSR(const DustGasDrag *, const GLevel<LT> &g, const int nsp,
                       const DvceArray1D<std::int64_t> &kq, KeyCSR &qsc) {
-    BuildKeyCSR(kq, SpeciesKeyBound(nsp, g.ncl, 6), 3, qsc);  // retired-compat
+    BuildKeyCSR(kq, SpeciesKeyBound(nsp, g.ncl, 6), 3, qsc);
   }
   static void Walk(const DustGasDrag *, const GLevel<LT> &g, const KeyCSR &qsc,
                    const DvceArray1D<int> &cfirst, const int ncell, const DvceArray1D<Real> &mrootsp,
@@ -1646,8 +1647,7 @@ struct GKern<LeafTraversal3D> {
 //----------------------------------------------------------------------------------------
 //! \fn DustGasDrag::MergeQuantumT
 //! \brief The production merge pass (quantum mode) of the refinable clouds, both traversals
-//! (the former 2-D quantum branch and the 3-D pass; the 2-D tent pass was
-//! retired):  // retired-compat
+//! (the former 2-D quantum branch and the 3-D pass; the 2-D tent pass was retired):
 //! (1) far-field release of lobed level-l clouds in merge cells of level l - 1; per level lev
 //! (L = lev - 1): (X, with cloud_merge_stencil) the exact re-merge of complete P1 families
 //! (3^d members, masses m_c / 2^(|a|+|b|(+|c|))) into level-L clouds; (G) the mass-quantum walk
@@ -1889,7 +1889,7 @@ void DustGasDrag::SortParticles() {
   const int nrdata = ppar->nrdata, nidata = ppar->nidata;
   const int nx1 = pmy_pack->pmesh->mb_indcs.nx1, nx2 = pmy_pack->pmesh->mb_indcs.nx2;
   // 3-D keys (block, k, j, i) as the cell-order index (UpdateCloudOrder); in 2-D nx3 = 1, k = 0
-  // (point particles, <dust>/point_sort_interval: 3-D keys on any 3-D mesh; cloud_dim == 3 implies
+  // (point particles, <dust>/test_point_sort_interval: 3-D keys on any 3-D mesh; cloud_dim == 3 implies
   // three_d, so the cloud keys are unchanged)
   const bool z3 = cloud_dim == 3 || pmy_pack->pmesh->three_d;
   const int nx3 = z3 ? pmy_pack->pmesh->mb_indcs.nx3 : 1;
@@ -1981,7 +1981,7 @@ void DustGasDrag::SortParticles() {
 
 //----------------------------------------------------------------------------------------
 //! \fn DustGasDrag::UpdateCloudOrder
-//! \brief cloud_order_interval = N: an index of the particles in (block, cell,
+//! \brief test_cloud_order_interval = N: an index of the particles in (block, cell,
 //! position) order, without moving them; the two production cloud kernels run in this order
 //! (CloudParForOrdered), the particles appended since the index was built in their own.  Every
 //! N cycles it is rebuilt; in between it is checked at the end of RefineClouds: each indexed

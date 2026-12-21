@@ -64,7 +64,6 @@ enabled = true
 source = dust
 kick = dust
 four_pi_G = 12.566370614359172   # G = 1
-setup = distributed
 solver = multigrid
 vertical_bc = periodic
 rtol = 1e-10
@@ -72,12 +71,12 @@ rtol = 1e-10
 <particles>
 particle_type = dust
 pusher = imex_dust
-ppc = 1
 
 <dust>
 nspecies = 1
-taus_1 = 1.0
-dust_to_gas = 1.0
+tau_s_1 = 1.0
+epsilon_1 = 1.0     # dust-to-gas ratio
+ppc_1 = 1           # particles per cell
 back_reaction = false
 deposit = tsc
 dt_cfl = 0.5
@@ -87,11 +86,10 @@ coupling = pc2
 pgen_name = dust_sg_shwave
 user_hist = true
 rho0 = 1.0
-eps_1 = 1.0
 cloud_root_random = true      # root parents (point particles on this uniform mesh)
-root_placement = lattice
-sgw_amp = 1.0e-4
+root_placement = lattice      # root parents on a lattice
+sgw_amp = 1.0e-4              # relative dust density amplitude A
 sgw_nx = -1                   # kx0 = -1
 sgw_ny = 1                    # ky = 1
-sgw_dt = 0.02
+sgw_dt = 0.02                 # sgwave.dat cadence
 sgw_dump_dt = 0.0             # >0: particle force dumps sgw_force.*.csv

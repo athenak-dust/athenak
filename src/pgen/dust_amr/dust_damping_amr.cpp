@@ -20,6 +20,12 @@
 //!
 //! With dust_test_v0 = 0 this is also the quiet set-up of uniform dust at rest that
 //! dust_freefall and dust_jeans start from.
+//!
+//! Other <problem> keys: rho0 (gas density, default 1), dust_test (must be damping, the
+//! default), dust_test_vz0 (default 0), dust_test_vz_mirror (default false), and the common
+//! placement and history keys of dust_setup.hpp (particle_placement default lattice).  Hidden
+//! test keys of <dust>/cloud_split_velocity: test_vgrad, test_vgrad_c, test_check,
+//! test_two_stream_v, test_two_stream_amp.
 
 #include <algorithm>
 #include <cmath>

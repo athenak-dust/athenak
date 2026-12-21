@@ -129,6 +129,8 @@ TaskStatus ParticlesBoundaryValues::SetNewPrtclGID() {
   // dust particles carry RK position registers (IPX1/IPY1/IPZ1) that must be shifted by
   // the same box length as the positions when a particle wraps at a periodic boundary
   const bool has_reg = (pmy_part->particle_type == ParticleType::dust);
+  // <dust>/compensated_push: the low-order parts of the positions (IPCZ, IPCZ1) mirror with them
+  const bool has_comp = has_reg && pmy_part->nrdata > IPCZ1;
 
   // shear-periodic x1 boundaries: particles crossing the radial mesh boundaries are
   // shifted azimuthally by the (folded) shear offset (positions only; velocities are
@@ -168,13 +170,16 @@ TaskStatus ParticlesBoundaryValues::SetNewPrtclGID() {
       const bool lo = (pr(IPZ,p) < z3a);
       if (x3bc == 1) {   // reflect: mirror the position (and the RK register) and the velocity
         const Real zf = lo ? z3a : z3b;
-        Real z = 2.0*zf - pr(IPZ,p);
+        const Real zr = 2.0*zf - pr(IPZ,p);
+        Real z = zr;
         if (z >= z3b) z = z3b - 1.0e-12*(z3b - z3a);
         if (z < z3a) z = z3a;
         pr(IPZ,p) = z;
+        if (has_comp) pr(IPCZ,p) = (z == zr) ? -pr(IPCZ,p) : 0.0;   // (a clamped position: exact)
         pr(IPVZ,p) = -pr(IPVZ,p);
         if (has_reg) {
           pr(IPZ1,p) = 2.0*zf - pr(IPZ1,p); pr(IPVZ1,p) = -pr(IPVZ1,p);
+          if (has_comp) pr(IPCZ1,p) = -pr(IPCZ1,p);
           // a refinable cloud's x3 lobe mirrors too: lobe 1 <-> 2 (bits
           // 9-10 of PLEV, dust::CloudGeometry::kCloudLobeShift3; 0 and 3 are symmetric;
           // point particles have no lobe bits)
@@ -193,6 +198,7 @@ TaskStatus ParticlesBoundaryValues::SetNewPrtclGID() {
           pr(IPX1,p) = pr(IPX,p); pr(IPY1,p) = pr(IPY,p); pr(IPZ1,p) = z;
           pr(IPVX1,p) = 0.0; pr(IPVY1,p) = 0.0; pr(IPVZ1,p) = 0.0;
         }
+        if (has_comp) {for (int c=IPCX; c<=IPCZ1; ++c) pr(c,p) = 0.0;}   // (exact positions)
       }
     }
     Real x1 = pr(IPX,p);
@@ -481,14 +487,6 @@ TaskStatus ParticlesBoundaryValues::CountSendsAndRecvs() {
     nsends = 0; nrecvs = 0; nprtcl_send = 0; nprtcl_recv = 0;
     return TaskStatus::complete;
   }
-  if (send_sort_device && nprtcl_send > kDeviceSortMin && DevExeSpace().concurrency() > 1) {
-    // (destination rank, particle index) on the device (see send_sort_device); the host
-    // copy for the message counts below
-    auto d_prefix = Kokkos::subview(sendlist.d_view, std::make_pair(0, nprtcl_send));
-    auto h_prefix = Kokkos::subview(sendlist.h_view, std::make_pair(0, nprtcl_send));
-    Kokkos::sort(DevExeSpace(), d_prefix, ParticleRankIndexLess());
-    Kokkos::deep_copy(h_prefix, d_prefix);
-  } else {
   // Sort sendlist on host by destrank.
   std::sort(sendlist.h_view.data(), sendlist.h_view.data() + nprtcl_send, SortByRank);
   // Copy only the sorted valid prefix back to the device.
@@ -498,7 +496,6 @@ TaskStatus ParticlesBoundaryValues::CountSendsAndRecvs() {
     auto d_prefix = Kokkos::subview(sendlist.d_view,
                                     std::make_pair(0, nprtcl_send));
     Kokkos::deep_copy(d_prefix, h_prefix);
-  }
   }
 
   // load STL::vector of ParticleMessageData with <sendrank, recvrank, nprtcls> for sends

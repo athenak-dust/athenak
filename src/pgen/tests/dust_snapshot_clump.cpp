@@ -16,6 +16,21 @@
 //! small source file, chooses the same deterministic subset, and retains only particles
 //! owned by its local uniform-grid MeshBlocks.  This avoids assuming that a clumped
 //! state has equal particle counts on every rank.
+//!
+//! Species: <dust>/tau_s_N (or stokes_N), epsilon_N and ppc_N (the same for every species).  The
+//! sum(ppc_N) times the cells of the mesh; particle q of the subset gets species q % nspecies,
+//! and species N carries the mass epsilon_N rho0 V_box (equal masses within a species).
+//!
+//! <problem> keys:
+//!   snapshot_file    the particle-VTK file (required)
+//!   snapshot_seed    hash seed of the subset of snapshot particles (default 1)
+//!   snapshot_x1min, snapshot_x1max, snapshot_x2min, snapshot_x2max   the coordinate range of
+//!                    the snapshot, mapped linearly onto the mesh (default the mesh range)
+//!   rho0             gas density (default 1)
+//!   gas_vx, gas_vy, gas_vz   uniform gas velocity (default 0)
+//!   slip_vx, slip_vy, slip_vz   dust velocity relative to the gas (default 0.1, 0, 0)
+//!   velocity_mode    uniform (gas + slip, default) | snapshot_centered (snapshot velocity
+//!                    minus its mean, plus gas + slip) | snapshot_raw (snapshot velocity)
 
 #include <algorithm>
 #include <cmath>
@@ -227,8 +242,8 @@ Real MapCoordinate(float source, Real source_min, Real source_max,
 //! \brief Initialize a controllable dust benchmark from a particle-snapshot template.
 
 void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
-  dust::RequireLegacySpeciesInit(pin, "dust_snapshot_clump");  // legacy species keys only
   user_hist_func = DustSnapshotClumpHistory;
+  if (pin->DoesBlockExist("dust")) dust::RequireDiscreteSpecies(pin, "dust_snapshot_clump");
   if (restart) return;
 
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
@@ -328,11 +343,14 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   std::vector<int> species_count(nspecies, 0);
   for (int q=0; q<target_count; ++q) ++species_count[q % nspecies];
   Real domain_volume = (meshsize.x1max - meshsize.x1min)*(meshsize.x2max - meshsize.x2min);
-  bool has_eps = pin->DoesParameterExist("problem", "eps_1");
+  const dust::SpeciesTable &spt = dust::Species(pin);
+  // particle q of the subset has species q % nspecies: equal ppc_N (the counts of the species
+  // then follow sum(ppc_N) per cell; unequal ppc_N have no layout here)
+  if (spt.abundance != "epsilon" || !spt.equal_ppc) {
+    Fatal("dust_snapshot_clump needs epsilon_N and the same ppc_N for every species");
+  }
   for (int s=0; s<nspecies; ++s) {
-    eps[s] = has_eps ? pin->GetReal("problem", "eps_" + std::to_string(s+1)) :
-                       pmbp->pdust->dust_to_gas/static_cast<Real>(nspecies);
-    if (eps[s] < 0.0) Fatal("Per-species dust-to-gas ratios must be nonnegative");
+    eps[s] = spt.value[s];
     particle_mass[s] = eps[s]*rho0*domain_volume/static_cast<Real>(species_count[s]);
   }
 

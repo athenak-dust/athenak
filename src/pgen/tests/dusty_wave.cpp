@@ -8,13 +8,14 @@
 //! Benitez-Llambay et al. 2019 Sec. 3.2; Krapp et al. 2024 Sec. 3.3). An isothermal gas
 //! is initialized with the exact (complex) eigenmode of the linearized gas-dust system
 //! for a right-traveling sound wave along x1, with N dust species of dust-to-gas ratios
-//! eps_s (<problem>/eps_1..N, default dust_to_gas/nspecies each). Perturbations evolve
+//! eps_s (<dust>/epsilon_N). Perturbations evolve
 //! as exp(i(k x - omega t)) with omega the root of
 //!     omega^2 * (1 + sum_s eps_s/(1 - i*omega*t_s)) = k^2 cs^2 ,
 //! solved by complex Newton iteration. The eigenvector may be normalized so that either
 //! the gas velocity amplitude is amp*cs (<problem>/normalization = velocity, default) or
 //! the gas density amplitude is amp*rho0 and real (normalization = density, matching
-//! Table 2 of Benitez-Llambay et al. 2019 and Fig. 4 of Krapp et al. 2024).
+//! Table 2 of Benitez-Llambay et al. 2019 and Fig. 4 of Krapp et al. 2024).  One wavelength
+//! along x1; other <problem> keys: amp (default 1e-6), rho0 (gas density, default 1).
 //!
 //! At the end of the run, L1 errors of the gas density/velocity fields and of the
 //! per-species particle velocities against the analytic damped wave are appended to
@@ -102,22 +103,16 @@ void WaveSetup(ParameterInput *pin, MeshBlockPack *pmbp, Mesh *pmesh,
 
   eps.resize(nspec);
   ts.resize(nspec);
-  bool has_eps = pin->DoesParameterExist("problem","eps_1");
-  // new species keys: epsilon_N of the resolved species table
+  // epsilon_N of the resolved species table
+  dust::RequireDiscreteSpecies(pin, "dusty_wave");
   const dust::SpeciesTable &spt = dust::Species(pin);
-  if (spt.new_init && spt.abundance != "epsilon") {
+  if (spt.abundance != "epsilon") {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "the dusty wave needs epsilon_N (Z_N belongs to stratified set-ups)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
   for (int s=0; s<nspec; ++s) {
-    if (spt.new_init) {
-      eps[s] = spt.value[s];
-    } else if (has_eps) {
-      eps[s] = pin->GetReal("problem","eps_" + std::to_string(s+1));
-    } else {
-      eps[s] = pdust->dust_to_gas/static_cast<Real>(nspec);
-    }
+    eps[s] = spt.value[s];
     ts[s] = pdust->taus.h_view(s);
   }
   omega = DustyWaveOmega(kwv, cs, eps, ts);
@@ -150,6 +145,8 @@ void WaveSetup(ParameterInput *pin, MeshBlockPack *pmbp, Mesh *pmesh,
 void ProblemGenerator::DustyWave(ParameterInput *pin, const bool restart) {
   pgen_final_func = DustyWaveErrors;
   user_hist_func = DustyWaveHistory;   // used only when <problem>/user_hist = true
+  // (also at a restart: the eigenmode uses one stopping time per species)
+  if (pin->DoesBlockExist("dust")) dust::RequireDiscreteSpecies(pin, "dusty_wave");
   if (restart) return;
 
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
@@ -205,18 +202,15 @@ void ProblemGenerator::DustyWave(ParameterInput *pin, const bool restart) {
   int ncells = indcs.nx1*indcs.nx2*indcs.nx3;
   int ppc_int = npart_permb/ncells;
   const dust::SpeciesTable &spt = dust::Species(pin);
-  const bool nkeys = spt.new_init;
-  if ((npart_permb != ppc_int*ncells) ||
-      (nkeys ? (ppc_int != spt.ppc_total) : (ppc_int % nspec != 0))) {
+  if ((npart_permb != ppc_int*ncells) || (ppc_int != spt.ppc_total)) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "Dusty wave requires <particles>/ppc to be an integer multiple of "
-              << "<dust>/nspecies (new keys: the sum of ppc_N)" << std::endl;
+              << "Dusty wave requires sum(ppc_N) particles in every cell" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  // slot -> species of a cell (interleaved as the legacy layout for equal ppc_N, else blocks)
-  const int ptot = nkeys ? spt.ppc_total : 1;
+  // slot -> species of a cell (interleaved for equal ppc_N, else blocks)
+  const int ptot = spt.ppc_total;
   DualArray1D<int> slot("dwave_slot", ptot);
-  for (int k=0; k<ptot; ++k) {int sp = 0, kk = 0; if (nkeys) spt.SlotSpecies(k, sp, kk); slot.h_view(k) = sp;}
+  for (int k=0; k<ptot; ++k) {int sp = 0, kk = 0; spt.SlotSpecies(k, sp, kk); slot.h_view(k) = sp;}
   slot.template modify<HostMemSpace>();
   slot.template sync<DevExeSpace>();
   auto slotd = slot.d_view;
@@ -226,7 +220,7 @@ void ProblemGenerator::DustyWave(ParameterInput *pin, const bool restart) {
   bool three_d = pmy_mesh_->three_d;
   int lnx1 = indcs.nx1, lnx2 = indcs.nx2, lnx3 = indcs.nx3;
   auto &taus_ = pdust->taus;
-  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // new species keys: sum of ppc_N
+  Real ppc = static_cast<Real>(dust::RootPpc(pin));   // the sum of ppc_N
 
   // copy per-species data into device-usable array:
   // [s][0,1]=Re,Im dv; [s][2,3]=Re,Im xi; [s][4]=mass factor
@@ -237,7 +231,7 @@ void ProblemGenerator::DustyWave(ParameterInput *pin, const bool restart) {
     damp.h_view(s,2) = xi[s].real();
     damp.h_view(s,3) = xi[s].imag();
     damp.h_view(s,4) = eps[s]*rho0*static_cast<Real>(nspec)/ppc;
-    if (nkeys && !spt.equal_ppc) {
+    if (!spt.equal_ppc) {
       damp.h_view(s,4) = (spt.ppc[s] > 0) ? eps[s]*rho0/static_cast<Real>(spt.ppc[s]) : 0.0;
     }
   }
@@ -250,7 +244,7 @@ void ProblemGenerator::DustyWave(ParameterInput *pin, const bool restart) {
     pi(PGID,p) = gids + m;
     int q = p - m*npart_permb;
     int c = q/ppc_int;
-    int s = nkeys ? slotd(q % ppc_int) : (q % ppc_int) % nspec;
+    int s = slotd(q % ppc_int);
     int i = c % lnx1;
     int j = (c/lnx1) % lnx2;
     int k = c/(lnx1*lnx2);

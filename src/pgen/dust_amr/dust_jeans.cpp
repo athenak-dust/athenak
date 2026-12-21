@@ -1,5 +1,13 @@
 // Physical growing eigenmode of the full two-fluid gas+dust self-gravity system.
 // Initialization and diagnostics only; no trajectory or later source is imposed.
+//!
+//! <problem> keys (all required): rho0 (gas density), jeans_phase, and the eigenpair of the
+//! mode with one wavelength along x1 (k = 2 pi/L_x, theta = k x + jeans_phase): jeans_sigma
+//! (growth rate), jeans_dg (gas density amplitude, rho0 + dg cos theta), jeans_ug (gas velocity,
+//! -ug sin theta), jeans_dd (dust density amplitude, imprinted as a particle displacement) and
+//! jeans_vd (dust velocity, -vd sin theta); the run stops unless (sigma, dg, ug, dd, vd) solve
+//! the linear full-SG equations to 1e-11.  The dust: <dust>/epsilon_1 and tau_s_1 (or stokes_1);
+//! the quiet lattice comes from dust_damping_amr, so its keys apply too.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -160,13 +168,15 @@ void JeansFinal(ParameterInput *,Mesh *pm) {
 }  // namespace
 
 void ProblemGenerator::DustJeans(ParameterInput *pin,const bool restart) {
-  dust::RequireLegacySpeciesInit(pin, "dust_jeans");  // legacy species keys only
   auto *pack=pmy_mesh_->pmb_pack;
   Require(pack->pdust && pack->ppart && pack->phydro && pack->pgrav &&
       pack->pdust->nspecies==1 && !pin->DoesBlockExist("shearing_box") &&
       !pack->phydro->peos->eos_data.is_ideal,"requires periodic isothermal gas+one dust species+SG");
-  mode.rho=pin->GetReal("problem","rho0");mode.eps=pin->GetReal("problem","eps_1");
-  mode.tau=pin->GetReal("dust","taus_1");mode.cs=pack->phydro->peos->eos_data.iso_cs;
+  dust::RequireDiscreteSpecies(pin,"dust_jeans");
+  const dust::SpeciesTable &spt=dust::Species(pin);   // epsilon_1, tau_s_1 (or stokes_1)
+  Require(spt.abundance=="epsilon","needs <dust>/epsilon_1");
+  mode.rho=pin->GetReal("problem","rho0");mode.eps=spt.value[0];
+  mode.tau=spt.tau_s[0];mode.cs=pack->phydro->peos->eos_data.iso_cs;
   mode.kappa=pin->GetReal("gravity","four_pi_G");
   mode.k=2*M_PI/(pmy_mesh_->mesh_size.x1max-pmy_mesh_->mesh_size.x1min);
   mode.phase=pin->GetReal("problem","jeans_phase");mode.sigma=pin->GetReal("problem","jeans_sigma");

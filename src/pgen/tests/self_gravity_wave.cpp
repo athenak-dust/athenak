@@ -8,6 +8,18 @@
 // jeans: physical isothermal/adiabatic linear mode initialization, without external forcing.
 // shear: physical isothermal shearing wave, compared externally with its linear ODE.
 // topology: explicitly diagnostic source reset before refinement checks, not hydro dynamics.
+// spitzer: isothermal self-gravitating slab in equilibrium, isolated z gravity, no rotation.
+//
+// <problem> keys: mode (one of the above, default poisson); rho0 (background density,
+// default 1); amp (relative density amplitude, default 1e-6 for jeans/shear, else 0.1);
+// phase (default 0.37); pressure (background pressure of an ideal EOS, default 1); nwx, nwy,
+// nwz (wavelengths per box length, default 1; nwy 0 for jeans; nwz 1 in 3-D except jeans and
+// slab, else 0); initial_time (poisson/topology only: the time the known wave is set at);
+// scheduled_amr (default false) with the refinement window refine_start <= t < refine_end
+// (default 0.02, 0.06) and the band refine_x1min..refine_x1max, refine_x2min..refine_x2max,
+// refine_x3min..refine_x3max (MeshBlock centers inside are refined by one level; defaults
+// the middle half of x1 and the whole x2, x3 ranges; spitzer: the whole x1, x2 ranges and
+// |z - z_c| < z_0).  Hidden test key: test_spitzer_reflect.
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>

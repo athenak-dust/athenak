@@ -35,7 +35,6 @@ x3min = 0
 x3max = 0.5
 <time>
 evolution = static
-integrator = rk2
 cfl_number = 0.3
 <hydro>
 eos = isothermal
@@ -44,19 +43,17 @@ reconstruct = wenoz
 rsolver = advect
 <gravity>
 enabled = true
-setup = distributed
-isolated_method = vacuum
 four_pi_G = 1
 vertical_bc = isolated
 rtol = 1e-11
 <problem>
 pgen_name = self_gravity_wave
-mode = slab
+mode = slab  # isolated slab (<gravity>/vertical_bc = isolated)
 rho0 = 1
-amp = 0.1
-nwx = 1
-nwy = 1
-nwz = 0
+amp = 0.1  # relative density amplitude
+nwx = 1  # wavelengths along x1
+nwy = 1  # wavelengths along x2
+nwz = 0  # must be 0 for the slab
 <output1>
 file_type = bin
 variable = gravity

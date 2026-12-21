@@ -16,12 +16,13 @@ namespace dust {
 // kernel of the former CloudCoupledOperator2D and the plain 3-D operator kernel written once): the
 // kick's gather (CloudGatherKickT: LeafApi::GatherLinear) of every cloud times m_p c_p, deposited with the weights of the kick's impulse deposit
 // (own: with the cloud's own weights, the operator check); kKeep: also the gathered velocity
+// (static: a header template holding a KOKKOS_LAMBDA, see CloudFieldDepositT in dust_leaf_api.hpp)
 template <class LTT, bool kKeep, typename PR, typename PI, typename GP, typename RS, typename GV>
-void CloudOperatorKernelT(const LTT &lt, const PR &pr, const PI &pi, const GP &gp, const RS &res,
-                          const GV &gv, const Real a_dt, const Real sh,
-                          const bool own, const int is, const int js,
-                          const int ks, const int npart, const DvceArray1D<int> &ord,
-                          const int nord) {
+static void CloudOperatorKernelT(const LTT &lt, const PR &pr, const PI &pi, const GP &gp,
+                                 const RS &res, const GV &gv, const Real a_dt, const Real sh,
+                                 const bool own, const int is, const int js,
+                                 const int ks, const int npart, const DvceArray1D<int> &ord,
+                                 const int nord) {
   using A = LeafApi<LTT>;
   constexpr int kC = A::kCache;
   const std::size_t sr = res.stride(1);

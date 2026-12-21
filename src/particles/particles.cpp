@@ -36,10 +36,9 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   // read number of particles per cell, and calculate number of particles this pack
-  // Dust: with <dust>/ppc_N (or ppc_per_species) the resolved species table
-  // (parsed here, before the allocation) gives the total; <particles>/ppc is then not
-  // allowed.  The dust use of <particles>/ppc alone is the legacy input (to be
-  // deprecated); other particle types retain this generic input.
+  // Dust: the resolved species table (parsed here, before the allocation) gives the
+  // total, the sum of <dust>/ppc_N (or ppc_per_species); <particles>/ppc is not read for
+  // dust.  Other particle types retain this generic input.
   Real ppc = static_cast<Real>(dust::RootPpc(pin));
 
   // compute number of particles as real number, since ppc can be < 1
@@ -102,7 +101,9 @@ Particles::Particles(MeshBlockPack *ppack, ParameterInput *pin) :
         // azimuthal velocity lives in IPVZ, matching gas IM3), plus the RK registers
         // (x1,v1), the recorded drag rate R_j, stopping time, and mass; with
         // <dust>/compensated_push also the low-order position parts (IPCX..IPCZ1)
-        nrdata = pin->GetOrAddBoolean("dust", "compensated_push", false) ? 23 : 17;
+        // (read only with a <dust> block: dust particles without it run the generic tasks)
+        nrdata = (pin->DoesBlockExist("dust") &&
+                  pin->GetOrAddBoolean("dust", "compensated_push", false)) ? 23 : 17;
         // PGID, PTAG, PSP (species index), PLEV (cloud level), PTAGH (high word of the
         // 64-bit tag)
         nidata = 5;

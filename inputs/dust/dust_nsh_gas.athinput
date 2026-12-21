@@ -64,6 +64,6 @@ omega0    = 1.0
 <problem>
 pgen_name        = dust_nsh
 user_hist        = false
-check_equilibrium = true
+check_equilibrium = true  # write the equilibrium errors at the end
 rho0             = 1.0
-etavk            = 0.05
+etavk            = 0.05  # eta*v_K (radial forcing a_x = 2*omega0*etavk)

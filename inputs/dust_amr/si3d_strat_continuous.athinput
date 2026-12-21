@@ -110,14 +110,13 @@ particle_x3_bc = outflow
 <problem>
 pgen_name = dust_si_strat
 user_hist = true
-check_equilibrium = false
 rho0 = 1.0
-etavk = 0.05
+etavk = 0.05                    # eta*v_K (radial forcing a_x = 2*omega0*etavk)
 H_p = 0.025                     # every species
-stratified_dust_sampling = gaussian
-nsh_vertical = true
-vertical_bc = li2018
+stratified_dust_sampling = gaussian  # equal-mass root parents with z ~ N(0, H_p)
+nsh_vertical = true             # NSH drift equilibrium of each height
+vertical_bc = li2018            # outflow z boundaries + gas mass renormalization (Li et al. 2018)
 cloud_root_random = true        # required by the gaussian sampling; point particles on a uniform mesh
-root_placement = random
-random_seed = 3
+root_placement = random         # root parents at random positions
+random_seed = 3                 # seed of the random placements
 dust_moments_hist = false          # true overflows the 20 hst columns (user_hist: 3 per species, species 1-6 only)

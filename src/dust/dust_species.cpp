@@ -6,8 +6,8 @@
 //! \file dust_species.cpp
 //! \brief The resolved dust species table (dust_species.hpp).  All checks happen here,
 //! once, before the particles are allocated: complete vectors
-//! (every species 1..nspecies, no index beyond nspecies), no mixing of a legacy and a new key
-//! for the same quantity, finite positive stopping times, non-negative abundances, integer
+//! (every species 1..nspecies, no index beyond nspecies), one form for each quantity,
+//! finite positive stopping times, non-negative abundances, integer
 //! ppc, a positive abundance only with particles and particles only with a positive abundance.
 
 #include "dust/dust_species.hpp"
@@ -127,7 +127,7 @@ std::vector<double> ResolveHp(ParameterInput *pin, const SpeciesTable &t) {
 
 SpeciesTable Parse(ParameterInput *pin) {
   SpeciesTable t;
-  const std::string D = "dust", P = "problem";
+  const std::string D = "dust";
   t.nspecies = pin->GetOrAddInteger(D, "nspecies", 1);
   const int n = t.nspecies;
   if (n < 1) Fail("<dust>/nspecies must be at least 1");
@@ -150,10 +150,9 @@ SpeciesTable Parse(ParameterInput *pin) {
   t.powerlaw = (dist == "powerlaw");
   t.continuous = (dist == "continuous");
   const bool gen = t.Generated();
-  const auto i_taus = Indexed(pin, D, "taus_"), i_tau = Indexed(pin, D, "tau_s_");
+  const auto i_tau = Indexed(pin, D, "tau_s_");
   const auto i_st = Indexed(pin, D, "stokes_"), i_eps = Indexed(pin, D, "epsilon_");
   const auto i_z = Indexed(pin, D, "Z_"), i_ppc = Indexed(pin, D, "ppc_");
-  const auto i_peps = Indexed(pin, P, "eps_");
   const bool range_tau = Has(pin, D, "tau_s_min") || Has(pin, D, "tau_s_max");
   const bool range_st = Has(pin, D, "stokes_min") || Has(pin, D, "stokes_max");
   const bool tot_eps = Has(pin, D, "epsilon"), tot_z = Has(pin, D, "Z");
@@ -162,8 +161,8 @@ SpeciesTable Parse(ParameterInput *pin) {
   // ---- stopping times
   t.tau_s.assign(n, 0.0);
   if (gen) {
-    if (!i_taus.empty() || !i_tau.empty() || !i_st.empty()) {
-      Fail("species_distribution = " + dist + " generates the stopping times: leave out taus_N, "
+    if (!i_tau.empty() || !i_st.empty()) {
+      Fail("species_distribution = " + dist + " generates the stopping times: leave out "
            "tau_s_N and stokes_N");
     }
     if (range_tau == range_st) {
@@ -218,7 +217,6 @@ SpeciesTable Parse(ParameterInput *pin) {
         t.tau_s[s] = (n == 1) ? lo : lo*std::pow(hi/lo, static_cast<double>(s)/(n - 1));
       }
     }
-    t.new_tau = true;
     t.tau_source = dist + (range_tau ? " (tau_s_min, tau_s_max)" : " (stokes_min, stokes_max)");
   } else {
     if (range_tau || range_st) {
@@ -226,23 +224,15 @@ SpeciesTable Parse(ParameterInput *pin) {
            "continuous");
     }
     if (Has(pin, D, "continuous_sampling")) Fail("continuous_sampling belongs to species_distribution = continuous");
-    const int kinds = (!i_taus.empty()) + (!i_tau.empty()) + (!i_st.empty());
-    if (kinds > 1) {
-      Fail("stopping times given by more than one of taus_N (legacy), tau_s_N, stokes_N: use one");
+    if (!i_tau.empty() && !i_st.empty()) {
+      Fail("stopping times given by both tau_s_N and stokes_N: use one");
     }
-    if (kinds == 0) Fail("the stopping times are missing: give tau_s_N (or stokes_N; legacy taus_N)");
-    if (!i_taus.empty()) {
-      Complete(i_taus, n, "taus_");
-      // legacy: read exactly as before (to be deprecated; tau_s_N is the new spelling)
-      for (int s=0; s<n; ++s) {
-        const double ts = pin->GetReal(D, "taus_" + std::to_string(s + 1));
-        if (ts <= 0.0) Fail("Dust stopping times must be positive");
-        t.tau_s[s] = ts;
-      }
-    } else if (!i_tau.empty()) {
+    if (i_tau.empty() && i_st.empty()) {
+      Fail("the stopping times are missing: give tau_s_N (or stokes_N)");
+    }
+    if (!i_tau.empty()) {
       Complete(i_tau, n, "tau_s_");
       for (int s=0; s<n; ++s) t.tau_s[s] = Positive(pin, D, "tau_s_" + std::to_string(s + 1));
-      t.new_tau = true;
       t.tau_source = "tau_s_N";
     } else {
       Complete(i_st, n, "stokes_");
@@ -250,22 +240,11 @@ SpeciesTable Parse(ParameterInput *pin) {
       for (int s=0; s<n; ++s) {
         t.tau_s[s] = Positive(pin, D, "stokes_" + std::to_string(s + 1))/t.omega_ref;
       }
-      t.new_tau = true;
       t.tau_source = "stokes_N";
     }
   }
 
   // ---- abundance and sampling
-  t.new_init = gen || !i_eps.empty() || !i_z.empty() || !i_ppc.empty() || tot_eps ||
-               tot_z || tot_ppc || Has(pin, D, "column_normalization");
-  if (!t.new_init) return t;   // legacy: <problem>/eps_N or dust_to_gas, <particles>/ppc
-  if (!i_peps.empty()) {
-    Fail("the new species keys (epsilon_N / Z_N / ppc_N) and the legacy <problem>/eps_N cannot be "
-         "mixed: give the abundances once");
-  }
-  if (Has(pin, D, "dust_to_gas")) {
-    Fail("the new species keys and the legacy <dust>/dust_to_gas cannot be mixed");
-  }
   t.value.assign(n, 0.0);
   t.ppc.assign(n, 0);
   if (gen) {
@@ -303,7 +282,10 @@ SpeciesTable Parse(ParameterInput *pin) {
            "continuous");
     }
     if (!i_eps.empty() && !i_z.empty()) Fail("give epsilon_N or Z_N, not both");
-    if (i_eps.empty() && i_z.empty()) Fail("ppc_N needs the abundances epsilon_N (or Z_N)");
+    if (i_eps.empty() && i_z.empty()) {
+      Fail("the abundances are missing: give epsilon_N (or Z_N) with ppc_N, or "
+           "species_distribution = powerlaw / continuous with epsilon (or Z) and ppc_per_species");
+    }
     if (i_ppc.empty()) Fail("epsilon_N / Z_N need the sampling ppc_N");
     t.abundance = i_eps.empty() ? "Z" : "epsilon";
     Complete(t.abundance == "Z" ? i_z : i_eps, n, t.abundance + "_");
@@ -353,15 +335,8 @@ SpeciesTable Parse(ParameterInput *pin) {
   if (t.ppc_total < 1) Fail("no particles: every ppc_N is 0");
   t.equal_ppc = true;
   for (int s=0; s<n; ++s) if (t.ppc[s] != t.ppc[0]) t.equal_ppc = false;
-  // the sampling is given once; <particles>/ppc is the legacy key
-  // and is not allowed next to ppc_N / ppc_per_species, not even as their sum.  The particle
-  // module takes the total from this table (RootPpc).
-  if (Has(pin, "particles", "ppc")) {
-    Fail("<particles>/ppc = " + pin->GetString("particles", "ppc") + " cannot be given with " +
-         (gen ? std::string("ppc_per_species") : std::string("ppc_N")) + " (the new "
-         "sampling keys; total " + std::to_string(t.ppc_total) + " per root cell): remove "
-         "<particles>/ppc");
-  }
+  // the particle module takes the total from this table (RootPpc); <particles>/ppc is not
+  // read for dust
   t.hp = ResolveHp(pin, t);
   return t;
 }
@@ -369,7 +344,7 @@ SpeciesTable Parse(ParameterInput *pin) {
 }  // namespace
 
 void SpeciesTable::SlotSpecies(const int k, int &s, int &kk) const {
-  if (!new_init || equal_ppc) {
+  if (equal_ppc) {
     s = k % nspecies;
     kk = k/nspecies;
     return;
@@ -384,7 +359,7 @@ void SpeciesTable::SlotSpecies(const int k, int &s, int &kk) const {
 
 std::vector<int> SpeciesTable::Offsets() const {
   std::vector<int> o(nspecies + 1, 0);
-  for (int s=0; s<nspecies; ++s) o[s + 1] = o[s] + (new_init ? ppc[s] : 0);
+  for (int s=0; s<nspecies; ++s) o[s + 1] = o[s] + ppc[s];
   return o;
 }
 
@@ -393,29 +368,22 @@ std::string SpeciesTable::Describe(const std::string &pre) const {
   h << std::setprecision(17);
   h << pre << "nspecies = " << nspecies << "\n";
   h << pre << "stopping_times = " << tau_source << "\n";
-  if (new_init) {
-    h << pre << "abundance = " << abundance;
-    if (abundance == "Z") h << " (column ratio, column_normalization = " << column_normalization << ")";
-    else h << " (initial reference ratio rho_d/rho_g; the midplane ratio if stratified)";
-    h << (continuous ? (equal_mass ? ", continuous (Monte Carlo, equal_mass: bins of equal mass, "
-                                     "equal-mass particles)"
-                                   : ", continuous (Monte Carlo, log_uniform: bins of equal width "
-                                     "in ln tau, mass-weighted particles)") :
-          (powerlaw ? ", power law" : ", explicit")) << "\n";
-    if (Generated()) h << pre << "mass_slope = " << mass_slope << "\n";
-    h << pre << abundance << "_total = " << total << "\n";
-    h << pre << "sampling = ppc_N per root cell, total " << ppc_total << " ("
-      << (equal_ppc ? "equal: species interleaved as the legacy layout" : "species in blocks")
-      << ")\n";
-  } else {
-    h << pre << "abundance = legacy (<problem>/eps_N or <dust>/dust_to_gas, as the problem "
-      << "generator reads them; to be deprecated)\n";
-    h << pre << "sampling = legacy <particles>/ppc shared by the species\n";
-  }
+  h << pre << "abundance = " << abundance;
+  if (abundance == "Z") h << " (column ratio, column_normalization = " << column_normalization << ")";
+  else h << " (initial reference ratio rho_d/rho_g; the midplane ratio if stratified)";
+  h << (continuous ? (equal_mass ? ", continuous (Monte Carlo, equal_mass: bins of equal mass, "
+                                   "equal-mass particles)"
+                                 : ", continuous (Monte Carlo, log_uniform: bins of equal width "
+                                   "in ln tau, mass-weighted particles)") :
+        (powerlaw ? ", power law" : ", explicit")) << "\n";
+  if (Generated()) h << pre << "mass_slope = " << mass_slope << "\n";
+  h << pre << abundance << "_total = " << total << "\n";
+  h << pre << "sampling = ppc_N per root cell, total " << ppc_total << " ("
+    << (equal_ppc ? "equal: species interleaved" : "species in blocks") << ")\n";
   for (int s=0; s<nspecies; ++s) {
     h << pre << "species." << s << " = input_index " << (s + 1) << ", tau_s " << tau_s[s];
     if (omega_ref > 0.0) h << ", stokes " << tau_s[s]*omega_ref;
-    if (new_init) h << ", " << abundance << " " << value[s] << ", ppc " << ppc[s];
+    h << ", " << abundance << " " << value[s] << ", ppc " << ppc[s];
     if (!hp.empty()) h << ", H_p " << hp[s];
     if (continuous) h << ", bin tau_s [" << tau_lo[s] << ", " << tau_hi[s] << "]";
     h << "\n";
@@ -426,9 +394,11 @@ std::string SpeciesTable::Describe(const std::string &pre) const {
 // the restart record species_table: ASCII lines, values with 17 digits
 //   species_table 1
 //   nspecies N
-//   stopping_times <source>          (tau_s_N | stokes_N | powerlaw (...) | taus_N (legacy))
+//   stopping_times <source>          (tau_s_N | stokes_N | powerlaw (...) | continuous (...);
+//                                     files of the legacy keys: taus_N (legacy))
 //   omega_ref <Omega of the Stokes numbers, 0: none>
-//   abundance epsilon | Z | legacy
+//   abundance epsilon | Z             (files of the legacy keys: legacy, with "value -",
+//                                     "ppc -" and "H_p -" in the species lines)
 //   column_normalization redraw | full_profile | domain | -
 //   species <input index> tau_s <t> stokes <St | -> <epsilon | Z | value> <v | -> ppc <n | -> H_p <h | ->
 std::string SpeciesTable::Record() const {
@@ -440,15 +410,10 @@ std::string SpeciesTable::Record() const {
   r << "omega_ref " << omega_ref << "\n";
   r << "abundance " << abundance << "\n";
   r << "column_normalization " << (column_normalization.empty() ? "-" : column_normalization) << "\n";
-  const std::string vk = new_init ? abundance : "value";
   for (int s=0; s<nspecies; ++s) {
     r << "species " << (s + 1) << " tau_s " << tau_s[s] << " stokes ";
     if (omega_ref > 0.0) {r << tau_s[s]*omega_ref;} else {r << "-";}
-    r << " " << vk << " ";
-    if (new_init) {r << value[s];} else {r << "-";}
-    r << " ppc ";
-    if (new_init) {r << ppc[s];} else {r << "-";}
-    r << " H_p ";
+    r << " " << abundance << " " << value[s] << " ppc " << ppc[s] << " H_p ";
     if (!hp.empty()) {r << hp[s];} else {r << "-";}
     r << "\n";
   }
@@ -495,20 +460,35 @@ bool SameValue(const std::string &a, const std::string &b) {
 }
 }  // namespace
 
+bool LegacySpeciesRecord(const std::string &file) {
+  return Field(ParseRecord(file).head, "abundance") == "legacy";
+}
+
 std::string CompareSpeciesRecords(const std::string &file, const std::string &input) {
   const RecordFields a = ParseRecord(file), b = ParseRecord(input);
   std::ostringstream d;
+  // a file written with the legacy species keys holds no abundances, ppc or H_p: only
+  // nspecies, omega_ref and the stopping times can be compared
+  const bool legacy = (Field(a.head, "abundance") == "legacy");
   for (const char *k : {"nspecies", "abundance", "column_normalization", "omega_ref"}) {
+    if (legacy && std::string(k) != "nspecies" && std::string(k) != "omega_ref") continue;
     const std::string x = Field(a.head, k), y = Field(b.head, k);
     if (!SameValue(x, y)) {
       d << "  " << k << ": restart file " << x << ", input " << y << "\n";
     }
   }
-  if (a.sp.size() != b.sp.size()) return d.str();
+  if (a.sp.size() != b.sp.size()) {
+    d << "  species lines: restart file " << a.sp.size() << ", input " << b.sp.size() << "\n";
+    return d.str();
+  }
   for (std::size_t s=0; s<a.sp.size(); ++s) {
     const auto &ra = a.sp[s], &rb = b.sp[s];
+    if (legacy && Field(ra, "tau_s") == "(none)") {
+      d << "  species " << (s + 1) << ": the restart file's record has no tau_s\n";
+    }
     for (std::size_t q=0; q<std::max(ra.size(), rb.size()); ++q) {
       const std::string k = (q < ra.size()) ? ra[q].first : rb[q].first;
+      if (legacy && k != "tau_s" && k != "stokes") continue;
       const std::string x = Field(ra, k), y = Field(rb, k);
       if (!SameValue(x, y)) {
         d << "  species " << (s + 1) << " (species_id " << s << "): " << k << ": restart file " << x
@@ -520,11 +500,8 @@ std::string CompareSpeciesRecords(const std::string &file, const std::string &in
 }
 
 double RootPpc(ParameterInput *pin) {
-  if (pin->DoesBlockExist("dust")) {
-    const SpeciesTable &t = Species(pin);
-    if (t.new_init) return static_cast<double>(t.ppc_total);
-  }
-  return pin->GetOrAddReal("particles", "ppc", 1.0);   // legacy and other particle types
+  if (pin->DoesBlockExist("dust")) return static_cast<double>(Species(pin).ppc_total);
+  return pin->GetOrAddReal("particles", "ppc", 1.0);   // other particle types
 }
 
 const SpeciesTable &Species(ParameterInput *pin) {
@@ -533,35 +510,26 @@ const SpeciesTable &Species(ParameterInput *pin) {
   if (!table || owner != pin) {
     table.reset(new SpeciesTable(Parse(pin)));
     owner = pin;
-    if (global_variable::my_rank == 0 && table->NewAPI()) {
+    if (global_variable::my_rank == 0) {
       std::cout << "# dust species:\n" << table->Describe("#   ") << std::flush;
     }
   }
   return *table;
 }
 
-void RequireLegacySpeciesInit(ParameterInput *pin, const char *pgen) {
-  if (Species(pin).new_init) {
-    Fail(std::string("problem generator ") + pgen + " does not implement the new abundance and "
-         "sampling keys (epsilon_N / Z_N / ppc_N, power law); use its legacy keys");
+void RequireDiscreteSpecies(ParameterInput *pin, const char *pgen) {
+  if (Species(pin).continuous) {
+    Fail(std::string("problem generator ") + pgen + " does not sample species_distribution = "
+         "continuous (per-particle stopping times): use tau_s_N / stokes_N or powerlaw");
   }
 }
 
-std::vector<double> SpeciesHp(ParameterInput *pin, const SpeciesTable &t, const double hgas,
-                              const bool legacy_default) {
-  const int n = t.nspecies;
-  if (!t.hp.empty()) {
-    if (Has(pin, "problem", "dust_hp")) {
-      Fail("the legacy <problem>/dust_hp and the new H_p keys cannot be mixed");
-    }
-    return t.hp;
+std::vector<double> SpeciesHp(ParameterInput *pin, const SpeciesTable &t) {
+  (void)pin;
+  if (t.hp.empty()) {
+    Fail("a stratified set-up needs <problem>/H_p_N, H_p or H_p_min with H_p_max (no default)");
   }
-  if (t.new_init && !legacy_default) {
-    Fail("a stratified set-up with the new species keys needs <problem>/H_p_N, H_p or "
-         "H_p_min with H_p_max (no default)");
-  }
-  const double h = pin->GetOrAddReal("problem", "dust_hp", hgas);   // legacy (to be deprecated)
-  return std::vector<double>(n, h);
+  return t.hp;
 }
 
 }  // namespace dust

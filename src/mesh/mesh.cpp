@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <cstdio> // fclose
@@ -57,10 +58,32 @@ Mesh::Mesh(ParameterInput *pin) :
   nprtcl_total(0),
   dtold(0.),
   dt_last_completed(0.),
+  dt_parabolic_sts(std::numeric_limits<float>::max()),
+  sts_max_dt_ratio(-1.0),
+  sts_integrator(parabolic::STSIntegrator::none),
   nmb_packs_thisrank(1) {
   // Native restart serializes the complete root index record, including coarse
   // fields which are unused at root level. Give those bytes deterministic values.
   mesh_indcs = RegionIndcs{};
+
+  std::string sts_method = pin->GetOrAddString("time", "sts_integrator", "none");
+  if (sts_method == "rkl2") {
+    sts_integrator = parabolic::STSIntegrator::rkl2;
+  } else if (sts_method != "none") {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+              << std::endl << "<time>/sts_integrator = '" << sts_method
+              << "' must be 'none' or 'rkl2'" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  sts_max_dt_ratio = pin->GetOrAddReal("time", "sts_max_dt_ratio", -1.0);
+  if (!std::isfinite(sts_max_dt_ratio) ||
+      (sts_max_dt_ratio != -1.0 && sts_max_dt_ratio <= 0.0)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+              << std::endl
+              << "<time>/sts_max_dt_ratio must be -1.0 or a positive real" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
   // Set physical size and number of cells in mesh (root level)
   mesh_size.x1min = pin->GetReal("mesh", "x1min");
   mesh_size.x1max = pin->GetReal("mesh", "x1max");
@@ -188,17 +211,6 @@ Mesh::Mesh(ParameterInput *pin) :
   // (refinable clouds or instant_switch; the dust module checks the rest), no MHD and no other
   // particles; in 2-D (the r-z shearing box, local source terms) only dust with periodic
   // boundaries.  A non-dust 2-D input keeps the original fail-closed behavior.
-  if (global_variable::my_rank == 0 && pin->DoesBlockExist("shearing_box")) {
-    dust::NoteDroppedKey(pin, "shearing_box", "experimental_smr",
-                         "a 3-D shearing box admits mesh refinement");
-    dust::NoteDroppedKey(pin, "shearing_box", "experimental_face_levels",
-                         "the x1-face blocks may always change level along x2");
-    dust::NoteDroppedKey(pin, "shearing_box", "experimental_shear_flux_skip",
-                         "always on with refinement");
-    dust::NoteDroppedKey(pin, "shearing_box", "experimental_oa_flux_correct", "always on");
-    dust::NoteDroppedKey(pin, "shearing_box", "experimental_coarse_shear",
-                         "always on with refinement");
-  }
   if (multilevel && pin->DoesBlockExist("shearing_box") && three_d &&
       (pin->DoesBlockExist("mhd") ||
        (pin->DoesBlockExist("particles") && !pin->DoesBlockExist("dust")))) {
@@ -607,62 +619,57 @@ void Mesh::NewTimeStep(const Real tlim) {
     dtold = 0.;
   }
 
-  // cycle over all MeshBlocks on this rank and find minimum dt
-  // Requires at least ONE of the physics modules to be defined.
-  // limit increase in timestep to 2x old value
-  dt = 2.0*dt;
+  // Cycle over all MeshBlocks on this rank and find the minimum cycle timestep,
+  // excluding diffusion processes selected for STS. Limit its increase to 2x.
+  Real dt_cycle = 2.0*dt;
+  dt_parabolic_sts = std::numeric_limits<float>::max();
+  Real sts_inverse_dt = 0.0;
 
   // Hydro timestep
   if (pmb_pack->phydro != nullptr) {
-    dt = std::min(dt, (cfl_no)*(pmb_pack->phydro->dtnew) );
-    // viscosity timestep
-    if (pmb_pack->phydro->pvisc != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->phydro->pvisc->dtnew) );
-    }
-    // thermal conduction timestep
-    if (pmb_pack->phydro->pcond != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->phydro->pcond->dtnew) );
-    }
+    dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->phydro->dtnew) );
     // source terms timestep
     if (pmb_pack->phydro->psrc != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->phydro->psrc->dtnew) );
+      dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->phydro->psrc->dtnew) );
     }
   }
   // MHD timestep
   if (pmb_pack->pmhd != nullptr) {
-    dt = std::min(dt, (cfl_no)*(pmb_pack->pmhd->dtnew) );
-    // viscosity timestep
-    if (pmb_pack->pmhd->pvisc != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->pmhd->pvisc->dtnew) );
-    }
-    // resistivity timestep (includes ambipolar diffusion, handled within Resistivity)
-    if (pmb_pack->pmhd->presist != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->pmhd->presist->dtnew) );
-    }
-    // thermal conduction timestep
-    if (pmb_pack->pmhd->pcond != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->pmhd->pcond->dtnew) );
-    }
+    dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->pmhd->dtnew) );
     // source terms timestep
     if (pmb_pack->pmhd->psrc != nullptr) {
-      dt = std::min(dt, (cfl_no)*(pmb_pack->pmhd->psrc->dtnew) );
+      dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->pmhd->psrc->dtnew) );
     }
+  }
+  // Diffusion-process timestep budgets
+  for (const auto &process : pmb_pack->parabolic_processes) {
+    Real process_dt = (cfl_no)*(process.ExplicitDt());
+    if (process.UsesSTS()) {
+      if (process_dt < std::numeric_limits<float>::max()) {
+        sts_inverse_dt += 1.0/process_dt;
+      }
+    } else {
+      dt_cycle = std::min(dt_cycle, process_dt);
+    }
+  }
+  if (sts_inverse_dt > 0.0) {
+    dt_parabolic_sts = 1.0/sts_inverse_dt;
   }
   // z4c timestep
   if (pmb_pack->pz4c != nullptr) {
-    dt = std::min(dt, (cfl_no)*(pmb_pack->pz4c->dtnew) );
+    dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->pz4c->dtnew) );
   }
   // Radiation timestep
   if (pmb_pack->prad != nullptr) {
-    dt = std::min(dt, (cfl_no)*(pmb_pack->prad->dtnew) );
+    dt_cycle = std::min(dt_cycle, (cfl_no)*(pmb_pack->prad->dtnew) );
   }
   // Particles timestep
   if (pmb_pack->pgrav != nullptr) {
     // Gravity dtnew already includes its own acceleration/free-fall safety factor.
-    dt = std::min(dt, pmb_pack->pgrav->dtnew);
+    dt_cycle = std::min(dt_cycle, pmb_pack->pgrav->dtnew);
   }
   if (pmb_pack->ppart != nullptr) {
-    dt = std::min(dt, (pmb_pack->ppart->dtnew) );
+    dt_cycle = std::min(dt_cycle, (pmb_pack->ppart->dtnew) );
   }
 
   // hidden diagnostic <dust>/test_dt_diag: this rank's limits before the global minimum
@@ -673,21 +680,55 @@ void Mesh::NewTimeStep(const Real tlim) {
   const Real dtd_part = (pmb_pack->ppart != nullptr) ? pmb_pack->ppart->dtnew :
                         std::numeric_limits<Real>::max();
 #if MPI_PARALLEL_ENABLED
-  // get minimum dt over all MPI ranks
-  MPI_Allreduce(MPI_IN_PLACE, &dt, 1, MPI_ATHENA_REAL, MPI_MIN, MPI_COMM_WORLD);
+  // get minimum cycle and parabolic timesteps over all MPI ranks
+  Real dt_reduction[2] = {dt_cycle, dt_parabolic_sts};
+  MPI_Allreduce(MPI_IN_PLACE, dt_reduction, 2, MPI_ATHENA_REAL, MPI_MIN, MPI_COMM_WORLD);
+  dt_cycle = dt_reduction[0];
+  dt_parabolic_sts = dt_reduction[1];
 #endif
   if (pmb_pack->pdust != nullptr && pmb_pack->pdust->dt_diag_thr > 0.0 &&
-      dt < pmb_pack->pdust->dt_diag_thr) {
-    pmb_pack->pdust->DtDiag(dt, dtd_hydro, dtd_grav, dtd_part);
+      dt_cycle < pmb_pack->pdust->dt_diag_thr) {
+    pmb_pack->pdust->DtDiag(dt_cycle, dtd_hydro, dtd_grav, dtd_part);
   }
 
   // optional hard cap (<time>/dtmax), e.g. for fixed-timestep convergence tests
-  dt = std::min(dt, dtmax);
+  dt_cycle = std::min(dt_cycle, dtmax);
+
+  if (sts_integrator != parabolic::STSIntegrator::none && sts_max_dt_ratio > 0.0 &&
+      dt_parabolic_sts < std::numeric_limits<float>::max()) {
+    dt_cycle = std::min(dt_cycle, sts_max_dt_ratio*dt_parabolic_sts);
+  }
+  dt = dt_cycle;
 
   // limit last time step to stop at tlim *exactly*
   if ( (time < tlim) && ((time + dt) > tlim) ) {dt = tlim - time;}
 
   return;
+}
+
+//----------------------------------------------------------------------------------------
+// \fn Mesh::RefreshSTSParabolicTimeStep()
+// \brief Refresh the globally minimum explicit timestep for STS processes.
+
+void Mesh::RefreshSTSParabolicTimeStep() {
+  dt_parabolic_sts = std::numeric_limits<float>::max();
+  Real sts_inverse_dt = 0.0;
+  for (const auto &process : pmb_pack->parabolic_processes) {
+    if (process.UsesSTS()) {
+      Real process_dt = (cfl_no)*(process.ExplicitDt());
+      if (process_dt < std::numeric_limits<float>::max()) {
+        sts_inverse_dt += 1.0/process_dt;
+      }
+    }
+  }
+  if (sts_inverse_dt > 0.0) {
+    dt_parabolic_sts = 1.0/sts_inverse_dt;
+  }
+
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &dt_parabolic_sts, 1, MPI_ATHENA_REAL, MPI_MIN,
+                MPI_COMM_WORLD);
+#endif
 }
 
 //----------------------------------------------------------------------------------------
@@ -717,6 +758,21 @@ void Mesh::AddCoordinatesAndPhysics(ParameterInput *pinput) {
     // Assign particle IDs
     if (pmb_pack->ppart != nullptr) {
       pmb_pack->ppart->CreateParticleTags(pinput);
+    }
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Mesh::AddCyclicZoom(ParameterInput *pin)
+
+void Mesh::AddCyclicZoom(ParameterInput *pin) {
+  if (adaptive && pmr != nullptr && pmr->pmrc != nullptr) {
+    auto rcrit = pmr->pmrc->rcrit;
+    for (auto it = rcrit.begin(); it != rcrit.end(); ++it) {
+      if (it->rmethod == RefCritMethod::cyclic_zoom) {
+        pzoom = new CyclicZoom(this, pin);
+        return;
+      }
     }
   }
 }

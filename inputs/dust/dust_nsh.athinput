@@ -70,17 +70,20 @@ omega0    = 1.0           # local orbital frequency
 <particles>
 particle_type = dust      # dust particles
 pusher        = imex_dust # pushed by the DustGasDrag module inside the IMEX stages
-ppc           = 3.0       # integer multiple of <dust>/nspecies
 
 <dust>
 nspecies      = 3         # number of dust species
-taus_1        = 0.01      # stopping times spanning tightly to marginally coupled
-taus_2        = 0.1
-taus_3        = 1.0
-dust_to_gas   = 1.0       # unused when eps_s are given below
+tau_s_1       = 0.01      # stopping times spanning tightly to marginally coupled
+tau_s_2       = 0.1
+tau_s_3       = 1.0
+epsilon_1     = 0.2       # per-species dust-to-gas ratios
+epsilon_2     = 0.5
+epsilon_3     = 0.3
+ppc_1         = 1         # particles per cell of each species (3 species: 3 per cell)
+ppc_2         = 1
+ppc_3         = 1
 back_reaction = true      # dust drags gas (PMBR)
 deposit       = tsc       # particle-mesh deposit scheme
-gamma_switch  = false     # fixed gamma = 1+1/sqrt(2)
 stopping_time_mode = species_fixed # species_fixed, particle_static, or dynamic
 dt_cfl        = 0.5       # particle transport CFL number
 
@@ -89,6 +92,3 @@ pgen_name = dust_nsh      # problem generator name
 user_hist = true          # per-species drift-velocity history
 rho0      = 1.0           # uniform gas density
 etavk     = 0.05          # eta*v_K (radial forcing a_x = 2*omega0*etavk)
-eps_1     = 0.2           # per-species dust-to-gas ratios
-eps_2     = 0.5
-eps_3     = 0.3

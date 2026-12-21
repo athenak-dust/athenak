@@ -50,7 +50,7 @@ class SelfGravity {
   // thread, overlapping the rest of a regrid (boundary values, dust rebuild). The rebuild uses
   // it only if the mesh and the shear offset are still those of the request; otherwise it is
   // discarded. Same code on the same data: the operators are bitwise those of the synchronous
-  // path. <gravity>/rebuild_prefetch (default as phase_prefetch).
+  // path. <gravity>/test_rebuild_prefetch (default as phase_prefetch).
   void PrefetchHierarchy(Real time);
   // kdk_reuse helpers; public only because NVCC device lambdas require it
   bool KdkReuseAllowed(Real time, Real shift);
@@ -63,7 +63,7 @@ class SelfGravity {
   void KickHydro(Real dt);
   // Both species receive the field sampled by the immediately preceding Solve.
   void KickMatter(Real dt);
-  // <gravity>/energy_source = kick (default) | flux | diag.  The half-kicks change
+  // <gravity>/test_energy_source = kick (default) | flux | diag.  The half-kicks change
   // the gas energy by the kinetic-energy change of the cell-centered momentum kick, sum rho v.g dt;
   // the potential energy W = 1/2 sum rho phi V changes with the face mass fluxes, so total
   // K + U + W drifts (12.3% / 5.4% at 32^3 / 64^3 in a test, all from this).  flux
@@ -148,7 +148,7 @@ class SelfGravity {
   std::unique_ptr<HierarchyAssembly> hierarchy_prefetch_;
   bool hierarchy_prefetch_enabled_ = false;
   std::uint64_t hierarchy_prefetch_used_ = 0, hierarchy_prefetch_discarded_ = 0;
-  // <gravity>/kdk_reuse (default on): the opening solve of a step keeps the
+  // <gravity>/test_kdk_reuse (default on): the opening solve of a step keeps the
   // closing field of the previous step when nothing but exact representation changes
   // (split, lobe release, migration, reordering) happened in between; see KdkReuseAllowed.
   bool kdk_reuse_ = false, reuse_check_ = false, reuse_valid_ = false;
@@ -177,7 +177,7 @@ class SelfGravity {
   DvceArray1D<int> physical_rows_;
   DvceArray1D<Real> cached_source_;  // physical source cells, independent of MG padding
   DvceArray5D<Real> extra_density_;
-  // The energy_source = flux / diag work arrays and the phibar ghost exchange
+  // The test_energy_source = flux / diag work arrays and the phibar ghost exchange
   DvceArray5D<Real> energy_phi_old_, energy_phibar_, energy_kick_, energy_mflx_[3], energy_cdummy_;
   MeshBoundaryValuesCC *energy_bval_ = nullptr;
   ParameterInput *pin_ = nullptr;

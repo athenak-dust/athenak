@@ -12,8 +12,8 @@
 //! midplane ratios, or with <problem>/nsh_vertical = true the NSH drift of the local dust-to-gas
 //! ratio at every height (Athena's par_strat3d.c with ipert = 0).
 //!
-//! The dust: the new species keys (<dust>/epsilon_N or Z_N, H_p_N, ppc_N; see the README) or
-//! the legacy ones (<problem>/eps_N, dust_hp).  <problem>/stratified_dust_sampling = gaussian
+//! The dust: the species keys (<dust>/epsilon_N or Z_N, ppc_N, <problem>/H_p_N; see the
+//! README).  <problem>/stratified_dust_sampling = gaussian
 //! draws equal-mass root parents with z ~ N(0, H_p) (root_placement = random; dust_zcut > 0
 //! truncates the Gaussian at |z| < dust_zcut); weight (default) places the particles uniformly
 //! and multiplies the masses by exp(-z^2/2H_p^2).  <problem>/dust_vz0 adds a uniform vz.
@@ -24,6 +24,14 @@
 //! boundaries of Li, Youdin & Simon (2018) and the gas mass renormalization after every cycle.
 //! Without <particles> and <dust> the problem is the gas-only control (hydrostatic gas at the
 //! dust-free drift u_phi = -etavk).
+//!
+//! Other <problem> keys: etavk (required: eta v_K, the radial gas forcing), rho0 (midplane gas
+//! density of the Gaussian, default 1), vbc_density_floor (li2018 density floor, default 1e-4),
+//! vbc_mean0 and vbc_dm (li2018: the initial mean gas density and the gas mass put back; written
+//! by the code and carried by the restart files, given in the input only for clouds_from /
+//! refine_from), clouds_from = FILE (a uniform point-particle state as level-0 refinable clouds,
+//! dust_clouds_from.cpp), refine_from = FILE (a uniform run of half the resolution, refined,
+//! dust_refine_from.cpp), and the common placement and history keys of dust_setup.hpp.
 
 #include <algorithm>
 #include <cmath>
@@ -347,13 +355,11 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
     Fatal("stratified_dust_sampling = gaussian draws root parents: cloud_root_random = true, "
           "root_placement = random");
   }
-  // the new species keys: abundances (epsilon_N, or Z_N converted to the midplane
-  // ratio below), per-species ppc and H_p from the resolved table; legacy inputs untouched
+  // the species: abundances (epsilon_N, or Z_N converted to the midplane ratio below),
+  // per-species ppc and H_p from the resolved table
   const dust::SpeciesTable *spt = dust_active ? &dust::Species(pin) : nullptr;
-  const bool new_init = (spt != nullptr) && spt->new_init;
   dust_setup::StratDust sd;
   sd.on = true;
-  sd.new_keys = new_init;
   sd.gauss = gs;
   sd.vz0 = pin->GetOrAddReal("problem", "dust_vz0", 0.0);
   std::vector<Real> &hps = sd.hp;   // per-species H_p
@@ -364,9 +370,9 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
   bool &redraw = sd.redraw;
   std::vector<Real> &wnorm = sd.wnorm;   // per species: the factor of the weights (redraw: 1/f_in)
   Real &mg_box = sd.mg_box;              // the initial gas mass of the box (Z with domain)
-  if (new_init) {
+  if (spt != nullptr) {
     for (int sp=0; sp<nspec; ++sp) eps[sp] = static_cast<Real>(spt->value[sp]);
-    const auto hv = dust::SpeciesHp(pin, *spt, hg, false);
+    const auto hv = dust::SpeciesHp(pin, *spt);
     hps.assign(hv.begin(), hv.end());
     const auto &ms = pmy_mesh_->mesh_size;
     const Real zc = gs ? pin->GetOrAddReal("problem", "dust_zcut", 0.0) : 0.0;
@@ -415,10 +421,6 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
         }
       }
     }
-  } else {   // legacy keys: the single <problem>/dust_hp (default H) for every species
-    hps.assign(nspec, pin->GetOrAddReal("problem", "dust_hp", hg));
-    finside.assign(nspec, 1.0);
-    wnorm.assign(nspec, 1.0);
   }
   dust_setup::CheckRadialForcing(pin, ax);
 
@@ -455,21 +457,13 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
     sgp_.q = 4.0*cs*omega0/(pg->four_pi_G*sig_g);
     sgp_.ag = pg->SourceGas() ? 1.0 : 0.0;
     sgp_.ad = (pg->SourceDust() && dust_active) ? 1.0 : 0.0;
-    // the dust column the set-up below places: all of eps rho0 sqrt(2 pi) H_p with the redraw
-    // (new keys) and with the legacy Gaussian sampling (samples outside drawn again, dust_zcut
-    // keeps the mass); the part of the Gaussian inside the sampling range otherwise (new keys:
-    // finside; the legacy weight sampling: uniform z in the box, masses exp(-z^2/2H_p^2))
+    // the dust column the set-up below places: all of eps rho0 sqrt(2 pi) H_p with the redraw;
+    // the part of the Gaussian inside the sampling range (finside) otherwise
     const auto &ms = pmy_mesh_->mesh_size;
     double sig_p = 0.0;
     if (dust_active) {
       for (int sp=0; sp<nspec; ++sp) {
-        double fin = finside[sp];
-        if (new_init && redraw) {
-          fin = 1.0;
-        } else if (!new_init) {
-          const double r2 = std::sqrt(2.0)*hps[sp];
-          fin = gs ? 1.0 : 0.5*(std::erf(ms.x3max/r2) - std::erf(ms.x3min/r2));
-        }
+        const double fin = redraw ? 1.0 : finside[sp];
         sig_p += eps[sp]*r0*std::sqrt(2.0*M_PI)*hps[sp]*fin;
       }
     }
@@ -507,7 +501,7 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
   dust_setup::NSHTableZ &nshtab = sd.ztab;
   sd.ztab_on = nsh_vertical;
   if (nsh_vertical) {
-    // the new keys: per-species H_p, and a truncated profile is not renormalized
+    // per-species H_p, and a truncated profile is not renormalized
     const Real hpz = hps[0];
     const auto &ms = pmy_mesh_->mesh_size;
     const int nt = std::max(4097, 64*pmy_mesh_->mesh_indcs.nx3 + 1);
@@ -522,11 +516,9 @@ void ProblemGenerator::DustSIStrat(ParameterInput *pin, const bool restart) {
     const Real zcut = pin->GetOrAddReal("problem", "dust_zcut", 0.0);
     const Real fcut = (zcut > 0.0) ? 1.0/std::erf(zcut/(std::sqrt(2.0)*hpz)) : 1.0;
     std::vector<Real> as(nspec, a), fcs(nspec, fcut);
-    if (new_init) {
-      for (int s=0; s<nspec; ++s) {
-        as[s] = 1.0/(hps[s]*hps[s]) - 1.0/(hg*hg);
-        fcs[s] = redraw ? 1.0/finside[s] : 1.0;   // redraw: the column inside the cut
-      }
+    for (int s=0; s<nspec; ++s) {
+      as[s] = 1.0/(hps[s]*hps[s]) - 1.0/(hg*hg);
+      fcs[s] = redraw ? 1.0/finside[s] : 1.0;   // redraw: the column inside the cut
     }
     std::vector<Real> ez(nspec), vxz(nspec, 0.0), vpz(nspec, 0.0);
     for (int n=0; n<nt; ++n) {

@@ -32,7 +32,6 @@ x2min = 0.25
 x2max = 0.75
 <time>
 evolution = static
-integrator = rk2
 cfl_number = 0.3
 <hydro>
 eos = isothermal
@@ -41,17 +40,16 @@ reconstruct = wenoz
 rsolver = advect
 <gravity>
 enabled = true
-setup = distributed
 four_pi_G = 1
 solver = multigrid
 vertical_bc = periodic
 rtol = 1e-11
 <problem>
 pgen_name = self_gravity_wave
-mode = poisson
-amp = 0.1
-nwx = 2
-nwy = 1
+mode = poisson  # static field check of a sinusoidal density
+amp = 0.1  # relative density amplitude
+nwx = 2  # wavelengths along x1
+nwy = 1  # wavelengths along x2
 <output1>
 file_type = bin
 variable = gravity

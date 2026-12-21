@@ -13,9 +13,12 @@
 // called in Finalize().
 
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <string>
 
+#include "diffusion/sts_rkl2.hpp"
+#include "diffusion/sts_types.hpp"
 #include "parameter_input.hpp"
 #include "outputs/outputs.hpp"
 #include "pgen/pgen.hpp"
@@ -25,12 +28,27 @@
 
 class Driver {
  public:
+  enum class STSSweep {none, pre, post};
+
+  struct STSController {
+    bool enabled = false;
+    parabolic::STSIntegrator integrator = parabolic::STSIntegrator::none;
+    STSSweep sweep = STSSweep::none;
+    Real dt_cycle = 0.0;
+    Real dt_sweep = 0.0;
+    Real dt_parabolic_min = std::numeric_limits<float>::max();
+    int nstages = 0;
+    int current_stage = 0;
+    parabolic::RKL2Coefficients coeffs;
+  };
+
   Driver(ParameterInput *pin, Mesh *pmesh, Real wtlim, Kokkos::Timer* ptimer);
   ~Driver() = default;
 
   // data
   TimeEvolution time_evolution;
   DvceArray6D<Real> impl_src;  // stiff source terms used in ImEx integrators
+  STSController sts;
 
   // folowing data only relevant for runs involving time evolution
   Real tlim;      // stopping time
@@ -52,8 +70,9 @@ class Driver {
   // beta-weighted hydro work (fluxes, their corrections and messages, RK update, source
   // terms) is skipped; everything else of the stage (boundary tail, orbital advection,
   // C2P, dt) still runs.  Stages <= 0 (initialization, ghost refresh) are never skipped.
+  // Never during an STS sweep, whose stage numbers are the RKL2 stages.
   bool SkipIdentityStage(int stage) const {
-    return stage >= 1 && stage <= nexp_stages &&
+    return sts.sweep == STSSweep::none && stage >= 1 && stage <= nexp_stages &&
            beta[stage-1] == 0.0 && gam0[stage-1] == 1.0 && gam1[stage-1] == 0.0;
   }
 
@@ -63,7 +82,7 @@ class Driver {
   void SetImEx2PlusCoefficients(Real gamma_new);
   void ExecuteTaskList(Mesh *pm, std::string tl, int stage);
   void Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool rflag);
-  void Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout);
+  void Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdflag);
   void Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout);
   void InitBoundaryValuesAndPrimitives(Mesh *pm);
 
@@ -72,6 +91,12 @@ class Driver {
   std::uint64_t nmb_updated_;   // running total of MB updated during run
   std::uint64_t npart_updated_; // running total of particles updated during run
   float lb_efficiency_;         // measure of how efficient was load balancing
+  void ResetSTSController();
+  void ValidateSTSConfiguration(Mesh *pm);
+  void RefreshSTSCycleState(Mesh *pm);
+  void BeginSTSSweep(Mesh *pm, STSSweep sweep);
+  void SetSTSStage(int stage);
+  void EndSTSSweep();
   void OutputCycleDiagnostics(Mesh *pm);
   Real UpdateWallClock();
 };
