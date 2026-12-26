@@ -1031,7 +1031,7 @@ void SolvePatchesDevice(const DevicePatchProblem &pb, DvceArray1D<double> mnew,
     KOKKOS_LAMBDA(const int q) {
       const int n = sz(q, 0);
       const int sb = 2*((n <= 64) ? 0 : 1) + flagged(q);
-      qkey(q) = (n < 2 || skp(q) != 0) ? std::numeric_limits<std::int64_t>::max()
+      qkey(q) = (n < 2 || skp(q) != 0) ? Kokkos::Experimental::finite_max_v<std::int64_t>
                         : (sb*top + top - 1 - n)*np + q;
     });
     if (npatch > 1) Kokkos::sort(qkey);

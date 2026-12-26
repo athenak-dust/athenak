@@ -137,7 +137,7 @@ struct NormReduction {
   }
   KOKKOS_INLINE_FUNCTION void operator()(int i, value_type &s) const {
     const Real a = fabs(x(i));
-    s.Join({a <= std::numeric_limits<Real>::max() ? a : Real(-1),1});
+    s.Join({a <= Kokkos::Experimental::finite_max_v<Real> ? a : Real(-1),1});
   }
 };
 #if MPI_PARALLEL_ENABLED
