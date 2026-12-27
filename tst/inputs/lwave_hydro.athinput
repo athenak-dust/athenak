@@ -47,7 +47,7 @@ evolution  = dynamic   # dynamic/kinematic/static
 integrator = rk2       # time integration algorithm
 cfl_number = 0.3       # The Courant, Friedrichs, & Lewy (CFL) Number
 nlim       = -1        # cycle limit (no limit if <0)
-tlim       = 1.0       # time limit
+tlim       = 1.0       # time limit in wave periods (linear_wave.cpp converts it to code time)
 ndiag      = 1         # cycles between diagostic output
 
 <hydro>
