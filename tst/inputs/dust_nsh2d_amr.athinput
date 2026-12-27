@@ -1,0 +1,127 @@
+# Three dust species and gas in a 2-D radial-vertical shearing box (Nakagawa et al. 1986 drift),
+# small stopping times, dust-to-gas ratio 14, scheduled refinement of the center to level 2 and
+# back, 2-D refinable clouds with G and R.
+# Used by tst/test_suite/dust/ and tst/compare_builds.py.
+
+<job>
+basename = dust_nsh2d_amr
+
+<output1>
+file_type = hst
+dt = 0.01
+data_format = %.16e
+
+<output2>
+file_type = phst
+dt = 0.05
+
+<output3>
+file_type = bin
+variable = dust_species         # dust_sN_rho and dust_sN_mom1..3 of every species
+precision = double
+dt = 0.12
+
+<mesh>
+nghost = 4
+nx1 = 64
+x1min = -0.5
+x1max = 0.5
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2 = 64
+x2min = -0.5
+x2max = 0.5
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+ix3_bc = periodic
+ox3_bc = periodic
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+nx3 = 1
+
+<mesh_refinement>
+refinement = adaptive
+num_levels = 3
+ncycle_check = 5
+refinement_interval = 5
+max_nmb_per_rank = 512
+
+<amr_criterion0>
+method = user                   # the refinement schedule amr_sched* below
+
+<time>
+tlim = 0.12
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim = -1
+ndiag = 1
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver = hlle
+
+<hydro_srcterms>
+const_accel = true
+const_accel_val = 0.1           # 2 Omega eta v_K
+const_accel_dir = 1
+
+<shearing_box>
+qshear = 1.5
+omega0 = 1.0
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+nspecies = 3
+tau_s_1 = 1e-4
+tau_s_2 = 1e-3
+tau_s_3 = 1e-2
+epsilon_1 = 8.0
+epsilon_2 = 4.0
+epsilon_3 = 2.0
+ppc_1 = 3                       # equal ppc_N on the lattice: the total (9) must be a square
+ppc_2 = 3
+ppc_3 = 3
+back_reaction = true
+deposit = tsc
+dt_cfl = 0.5
+coupling = imex
+amr_pic = refinable_cloud
+refinable_mode = default
+cloud_merge_dt_omega = 0.01
+cloud_resample_dt_omega = 0.01
+amr_sched_n = 2
+amr_sched1_t0 = 0.0
+amr_sched1_t1 = 0.08
+amr_sched1_x1min = -0.25
+amr_sched1_x1max = 0.25
+amr_sched1_x2min = -0.25
+amr_sched1_x2max = 0.25
+amr_sched1_level = 1
+amr_sched2_t0 = 0.02
+amr_sched2_t1 = 0.05
+amr_sched2_x1min = -0.25
+amr_sched2_x1max = 0.25
+amr_sched2_x2min = -0.25
+amr_sched2_x2max = 0.25
+amr_sched2_level = 2
+
+<problem>
+pgen_name = dust_nsh
+user_hist = true
+rho0 = 1.0
+etavk = 0.05  # eta*v_K (radial forcing a_x = 2*omega0*etavk)
+cloud_root_random = true  # root parents split to the leaves as refinable clouds
+root_placement = lattice  # root parents on a lattice

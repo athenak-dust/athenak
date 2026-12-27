@@ -32,6 +32,7 @@
 #include "mesh/mesh.hpp"
 #include "mesh/meshblock.hpp"
 #include "mesh/meshblock_pack.hpp"
+#include "bvals/mpi_buffer.hpp"
 #include "dust.hpp"
 
 namespace dust {
@@ -143,8 +144,8 @@ void Exchange(DustHalo &h, const int nc, const bool reverse, const Acc &acc) {
   const DvceArray1D<int> out_cell = reverse ? h.rcell : h.scell;
   const DvceArray1D<int> in_cell = reverse ? h.scell : h.rcell;
   const int nout = out_off[h.npeer], nin = in_off[h.npeer];
-  if (h.sbuf.extent_int(0) < nout*nc) Kokkos::realloc(h.sbuf, nout*nc);
-  if (h.rbuf.extent_int(0) < nin*nc) Kokkos::realloc(h.rbuf, nin*nc);
+  GrowMPIBuffer(h.sbuf, static_cast<std::size_t>(nout)*nc, h.reuse);
+  GrowMPIBuffer(h.rbuf, static_cast<std::size_t>(nin)*nc, h.reuse);
   auto sbuf = h.sbuf;
   auto rbuf = h.rbuf;
   const int tag = reverse ? 2 : 1;

@@ -898,7 +898,8 @@ struct DustHalo {
   unsigned long long nexch[2] = {0, 0};
   std::vector<int> peer, soff, roff;
   DvceArray1D<int> scell, rcell;
-  DvceArray1D<Real> sbuf, rbuf;
+  DvceArray1D<Real> sbuf{"dust_halo_send", 0}, rbuf{"dust_halo_recv", 0};
+  bool reuse = false;                  // headroom of sbuf, rbuf (bvals/mpi_buffer.hpp)
   long long nblk_send = 0, nblk_recv = 0;   // blocks in the lists (for the log)
   // the rectangle [i0, i1) x [j0, j1) x [k0, k1) (interior cell indices; 2-D: k0 = 0, k1 = 1) of
   // every halo slot that this rank receives, by halo slot (slot - nmb)
@@ -986,6 +987,21 @@ struct DustGasDragTaskIDs {
 };
 
 namespace dust {
+
+// The gas response to the IMEX residual r = (D - G)/(rho + Q) of a cell (hidden
+// test_imex_residual_gas_cap = K; kmax < 1: off): the gas takes rho r times the return value, 1
+// when off, else min(1 + Q/rho, K); the dust takes Q r times ds, so that both add up to (rho + Q) r.
+KOKKOS_INLINE_FUNCTION
+Real ImexGasGain(const Real rho, const Real q, const Real kmax, Real &ds) {
+  ds = 1.0;
+  if (kmax < 1.0) return 1.0;
+  if (q <= (kmax - 1.0)*rho) {   // the gas takes the whole residual, nothing is left for the dust
+    ds = 0.0;
+    return 1.0 + q/rho;
+  }
+  ds = fmax(0.0, 1.0 - (kmax - 1.0)*rho/q);
+  return kmax;
+}
 
 // a list of numbers "a b c" or "a, b, c" (input keys such as <dust>/cloud_resample_eta_levels): false
 // if any token is not a whole finite number (nothing is dropped silently)
@@ -1107,7 +1123,7 @@ void PMWeights(const Real x, const Real xmin, const Real xmax, const int nx,
   // same uniform-grid geometry as CellCenterX, this uses one division rather than
   // forming dx and then dividing by it twice.
   Real cell = (x - xmin)*(static_cast<Real>(nx)/(xmax - xmin));
-  int ig = static_cast<int>(cell + 1.0) - 1;
+  int ig = static_cast<int>(Kokkos::floor(cell + 1.0)) - 1;   // (cell may be negative)
   Real del = cell - (static_cast<Real>(ig) + 0.5);
   ip = ig + is;
   if (scheme == 0) {
@@ -1124,6 +1140,100 @@ void PMWeights(const Real x, const Real xmin, const Real xmax, const int nx,
     w[2] = 0.5*SQR(0.5 + del);
   }
 }
+
+// Whether the center cell of position x lies more than reach cells beyond the block's active
+// cells (or x is not a number).
+KOKKOS_INLINE_FUNCTION
+bool PMOutsideHalo(const Real x, const Real xmin, const Real xmax, const int nx,
+                   const int reach) {
+  const Real c = (x - xmin)*(static_cast<Real>(nx)/(xmax - xmin)) + reach;
+  return !(c >= 0.0 && c < static_cast<Real>(nx + 2*reach));
+}
+
+// The check of a particle's stencil in the IMEX deposit and kick and in the PC2 step (there at the
+// predicted midpoint): ys is the x2 position used by the weights (shifted into the frame of the gas
+// in a 3-D shearing box).  Stops the run.
+// With back-reaction the center may lie one cell beyond the block (reach = 1: the range of the
+// ghost deposits).  A gather alone may use every ghost layer that the u* exchange has filled, at
+// faces of any kind: reach = nghost less the radius of the stencil.
+template <class Box>
+KOKKOS_INLINE_FUNCTION
+void PMCheckHalo(const int p, const int gid, const Real x, const Real y, const Real ys,
+                 const Real z, const Box &b, const int nx1, const int nx2, const int nx3,
+                 const bool three_d, const int reach) {
+  if (PMOutsideHalo(x, b.x1min, b.x1max, nx1, reach) ||
+      PMOutsideHalo(ys, b.x2min, b.x2max, nx2, reach) ||
+      (three_d && PMOutsideHalo(z, b.x3min, b.x3max, nx3, reach))) {
+    Kokkos::printf("### FATAL ERROR: DustGasDrag halo violation: p=%d gid=%d x=(%.6e %.6e %.6e), "
+                   "x2 in the frame of the gas %.6e, block x1=[%.4e,%.4e] x2=[%.4e,%.4e] "
+                   "x3=[%.4e,%.4e].  If only x2 in the frame of the gas is outside, the shear "
+                   "moves the particle by more than %d cell(s) in a stage: reduce <dust>/dt_cfl "
+                   "or <time>/cfl_number, or set <time>/dtmax\n",
+                   p, gid, x, y, z, ys, b.x1min, b.x1max, b.x2min, b.x2max, b.x3min, b.x3max,
+                   reach);
+    Kokkos::abort("DustGasDrag: particle outside deposit halo");
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \struct CenterStrips
+//! \brief The cells beyond the x2 faces of this rank's blocks that can hold the center of a point
+//! particle in the frame of the gas (dust_center.cpp): entries grouped in strips, those in cells
+//! of this rank first, then by the rank that owns the cells.
+
+struct CenterStrips {
+  bool built = false;            // for the current mesh
+  bool reuse = false;            // headroom of the buffers (bvals/mpi_buffer.hpp)
+  int nent = 0, nlocal = 0;      // entries, and those in cells of this rank
+  int nrecv = 0;                 // entries of other ranks' strips in cells of this rank
+  DvceArray3D<int> off;          // (m, face, quarter): first entry of a strip, -1: none
+  DvceArray2D<int> dlev;         // (m, face): level of the blocks beyond minus the block's level
+  DvceArray1D<int> tgt;          // cells of this rank: of the nlocal entries, then of the nrecv
+  DvceArray1D<Real> val, rbuf;   // the values of the entries, and of the received ones (these
+                                 // three may be longer than their contents)
+  std::vector<int> send_rank, send_off, send_cnt, recv_rank, recv_off, recv_cnt;
+#if MPI_PARALLEL_ENABLED
+  MPI_Comm comm = MPI_COMM_NULL;
+#endif
+
+  // The cell of x along one direction for a particle of the block, counted from the first active
+  // cell.  A position just below a face can round to the cell beyond it (x - xmin + dx of a
+  // small negative x next to a face at 0): the particle is the block's, so is the cell.
+  KOKKOS_INLINE_FUNCTION
+  static int OwnCell(const Real x, const Real xmin, const Real xmax, const int nx) {
+    const Real cell = (x - xmin)*(static_cast<Real>(nx)/(xmax - xmin));   // (as PMWeights)
+    const int i = static_cast<int>(Kokkos::floor(cell + 1.0)) - 1;
+    return (i < 0) ? 0 : ((i > nx - 1) ? nx - 1 : i);
+  }
+
+  // The x2 face beyond which the shifted position ys lies: 0 inner, 1 outer, -1 none.  The block
+  // is the half-open interval of the particle migration, not a rounded cell index.
+  KOKKOS_INLINE_FUNCTION
+  static int Face(const Real ys, const RegionSize &b) {
+    return (ys < b.x2min) ? 0 : ((ys >= b.x2max) ? 1 : -1);
+  }
+
+  // The entry of the center at (x, ys, z) beyond face f of block m, in the cells i and k of the
+  // block along x1 and x3 (OwnCell).
+  KOKKOS_INLINE_FUNCTION
+  static int Entry(const DvceArray3D<int> &off, const DvceArray2D<int> &dlev, const int m,
+                   const int f, const int i, const int k, const Real x, const Real ys,
+                   const Real z, const RegionSize &b, const int nx1, const int nx2,
+                   const int nx3) {
+    if (dlev(m,f) == 0) return off(m,f,0) + k*nx1 + i;
+    if (dlev(m,f) < 0) return off(m,f,0) + (k/2)*(nx1/2) + i/2;
+    // finer blocks: the quarter of the face that holds the particle, the cell of that finer block,
+    // and the half of the layer of one cell beyond the face (the inner face is the end of the
+    // finer blocks: half a cell below it is layer 0)
+    const Real xmid = 0.5*(b.x1min + b.x1max), zmid = 0.5*(b.x3min + b.x3max);
+    const int a = (x >= xmid) ? 1 : 0, c = (z >= zmid) ? 1 : 0;
+    const int fi = OwnCell(x, a ? xmid : b.x1min, a ? b.x1max : xmid, nx1);
+    const int fk = OwnCell(z, c ? zmid : b.x3min, c ? b.x3max : zmid, nx3);
+    const Real d = ((f == 1) ? ys - b.x2max : b.x2min - ys)*(nx2/(b.x2max - b.x2min));
+    const int layer = ((f == 1) ? (d >= 0.5) : (d > 0.5)) ? 1 : 0;
+    return off(m,f,a + 2*c) + (layer*nx3 + fk)*nx1 + fi;
+  }
+};
 
 //----------------------------------------------------------------------------------------
 //! \class DustGasDrag
@@ -1663,6 +1773,15 @@ class DustGasDrag {
   void CloudImplicitConsistency3D(Driver *pdrive, int stage);
   bool imex_consistent_gas = true;
   DvceArray5D<Real> imex_resid;
+  // hidden key <dust>/test_imex_residual_gas_cap = K >= 1 (points and clouds; default: 5 with
+  // drag_solver = dc1 / dc2, off = -1 with local; SetResidualGasCap): the gas takes
+  // rho r min(1 + Q/rho, K) of a cell's residual, the dust the rest: the mirror back-reaction
+  // where Q/rho <= K - 1, close to the mass share for the dust where Q/rho >> K.  K = 1: the mass
+  // share everywhere; test_imex_consistent_gas = false: the mirror everywhere, K is not used.
+  // Exception: points give a cell that is no particle's center all of the residual (the clouds'
+  // floor and overlap rules return the dust's part there too).
+  Real imex_gas_amp = -1.0;
+  void SetResidualGasCap(ParameterInput *pin);
   // hidden key <dust>/test_imex_residual_to_center_upto_nominal (default true): for 3-D
   // refinable clouds with coupling = imex, back-reaction and imex_consistent_gas
   // the three parts below, always together (false, or any other set-up: none
@@ -2008,14 +2127,29 @@ class DustGasDrag {
                                 Real a_dt, bool correct_field);
   void CompleteCopyExchange(DvceArray5D<Real> &field);
   void CompleteAddExchange(DvceArray5D<Real> &field);
-  // point particles (dc1 / dc2) in 3-D with a shearing box or physical x3 faces: the copy
-  // exchange of the operator is the stage's u* exchange (ExchangeUstarBlocking: shear collection,
-  // x3 values), the additive one the general deposit remap (DepRemapPlan, as the deposits)
+  // point particles (dc1 / dc2) in 3-D with a shearing box or physical x3 faces, and on a refined
+  // mesh (instant_switch): the copy exchange of the operator is the stage's u* exchange
+  // (ExchangeUstarBlocking: restriction, shear collection, prolongation, x3 values), the additive
+  // one the remap of the deposits (3-D: DepRemapPlan, 2-D: the local leaf map)
   bool point_dc_general = false;
   Real dc_point_sh_ = 0.0;         // the stage's ImplicitShearShift (the point gather / deposit)
   void PointCopyExchange(DvceArray5D<Real> &field);
   void PointOperatorParticles(DvceArray5D<Real> &field, DvceArray5D<Real> &result, Real a_dt,
                               DvceArray2D<Real> *gath);
+  // hidden test_drag_diagnostic_interval with dc1 / dc2: the residual of the coupled system after
+  // k sweeps (work = A u*), or as the kick leaves it (work = its exchanged impulse deposit)
+  bool PointDcDiagActive() const;
+  void PointDcResidual(DvceArray5D<Real> &work, const bool kick, const int stage, const int k);
+  // ... and the momentum of gas and dust (sum[0..2], sum[3]: of the magnitudes), with the impulse
+  // deposit dmom that the gas has not taken yet if impulse = true
+  void PointMomentum(const bool impulse, double sum[4]);
+  // the center cells beyond the x2 faces of the blocks in a 3-D shearing box (dust_center.cpp)
+  CenterStrips center_strips;
+  void BuildCenterStrips();
+  void CenterMessages(const bool forward, const int nvar);
+  void CenterForward(DvceArray5D<Real> &res);
+  void CenterBack(DvceArray5D<Real> &res);
+  void CenterMassDiag(const DvceArray5D<Real> &res, const Real a_dt, const int stage);
   void GlobalDot(DvceArray5D<Real> &left, DvceArray5D<Real> &right, Real value[3]);
   void GlobalPreconditionedNorm(DvceArray5D<Real> &residual, Real value[3]);
   int StrictPCG(Real a_dt, bool residual_is_current);
@@ -2028,6 +2162,7 @@ class DustGasDrag {
   TaskStatus RecvPMBR(Driver *pdrive, int stage);
   TaskStatus ApplyPMBR(Driver *pdrive, int stage);         // u0 += dmom; dmom -> R_g
   TaskStatus NewTimeStep(Driver *pdrive, int stage);
+  void FirstTimeStep(Driver *pdrive);
   // ...in "after_stagen" list
   TaskStatus ClearParticleSend(Driver *pdrive, int stage);
   TaskStatus ClearParticleRecv(Driver *pdrive, int stage);

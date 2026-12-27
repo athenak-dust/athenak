@@ -1,7 +1,13 @@
-// Regression for full-period vacuum cells and terminal-operator rank checks.
-// Build gravity_coarse_check explicitly; run outside the source tree, optionally
-// under MPI. No files are written. The C1 case failed before the geometry repair.
+//========================================================================================
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+//! \file sg_coarse_grid.cpp
+//! \brief Unit test (<problem>/pgen_name = sg_coarse_grid): the self-gravity multigrid
+//! with a vacuum above and below the box (mean gravity of a sheet, shear phases, root counts
+//! that are not powers of two), and the guards of its coarsest direct solve.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -9,9 +15,18 @@
 #include <string>
 #include <vector>
 
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "gravity/geometric_mg.hpp"
 #include "gravity/vacuum_mesh.hpp"
 
+#if SINGLE_PRECISION_ENABLED
+void ProblemGenerator::SGCoarseGridUnit(ParameterInput *pin, const bool restart) {
+  UnitTestNeedsDouble("sg_coarse_grid");
+}
+#else
 namespace {
 using namespace gravity;
 using Vector = DvceArray1D<Real>;
@@ -77,28 +92,32 @@ void RankChecks(int rank) {
   SparseMultigrid solver(singleton);
   if (rank == 0) std::cout << "terminal scale/nullspace guards PASS\n";
 }
-void VacuumMean(int rank, int ranks, bool shear, Real xlength) {
+void VacuumMean(int rank, int ranks, bool shear, Real xlength,
+                std::array<int,3> roots = {16,16,16}, std::array<int,3> block = {8,8,8}) {
   CompositeDomain domain;
-  domain.ndim = 3; domain.root_counts = {16,16,16};
+  domain.ndim = 3; domain.root_counts = roots;
   domain.hi = {xlength,1,1}; domain.isolated_z = true;
   domain.shear_phase_updates = shear;
   std::vector<GravityPatch> patches;
-  for (int z = 0; z < 2; ++z) for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
-    const int refine = x == 0 && y == 0 && z == 0 ? 2 : 1;
-    for (int k = 0; k < refine; ++k) for (int j = 0; j < refine; ++j)
-      for (int i = 0; i < refine; ++i) {
-        GravityPatch p;
-        p.lo = {(x+Real(i)/refine)*xlength/2,(y+Real(j)/refine)/2,
-                (z+Real(k)/refine)/2};
-        p.hi = {p.lo[0]+xlength/(2*refine),p.lo[1]+Real(1)/(2*refine),
-                p.lo[2]+Real(1)/(2*refine)};
-        p.cells = {8,8,8}; p.gid = patches.size(); p.owner = p.gid%ranks;
-        patches.push_back(p);
-      }
-  }
+  const std::array<int,3> count{roots[0]/block[0],roots[1]/block[1],roots[2]/block[2]};
+  const std::array<Real,3> width{xlength/count[0],Real(1)/count[1],Real(1)/count[2]};
+  for (int z = 0; z < count[2]; ++z) for (int y = 0; y < count[1]; ++y)
+    for (int x = 0; x < count[0]; ++x) {
+      const int refine = x == 0 && y == 0 && z == 0 ? 2 : 1;
+      for (int k = 0; k < refine; ++k) for (int j = 0; j < refine; ++j)
+        for (int i = 0; i < refine; ++i) {
+          GravityPatch p;
+          p.lo = {(x+Real(i)/refine)*width[0],(y+Real(j)/refine)*width[1],
+                  (z+Real(k)/refine)*width[2]};
+          for (int d = 0; d < 3; ++d) p.hi[d] = p.lo[d]+width[d]/refine;
+          p.cells = block; p.gid = patches.size(); p.owner = p.gid%ranks;
+          patches.push_back(p);
+        }
+    }
   auto extended = BuildVacuumMesh(patches,domain,ranks);
   domain = extended.domain;
   auto system = BuildGeometricHierarchy(extended.patches,domain,rank,ranks,true,true);
+  Check(system.hierarchy.matrices.back().global_rows <= 128,"the coarsening stopped early");
   SparseMultigrid solver(system.hierarchy);
   std::vector<std::vector<int>> rows{system.fine_geometry->PhaseRows()};
   for (auto &g : system.coarse_geometry) rows.push_back(g->PhaseRows());
@@ -142,39 +161,46 @@ void VacuumMean(int rank, int ranks, bool shear, Real xlength) {
     Check(stats.converged && !stats.preconditioner_breakdown && residual <= 1.e-10,
           "C1/vacuum mean solve failed or true residual disagrees");
     if (rank == 0) std::cout << "C1 mean shear=" << shear << " Lx=" << xlength
+        << " roots=" << roots[0] << 'x' << roots[1] << 'x' << roots[2]
         << " phase=" << phase << " iterations=" << stats.iterations
         << " true_residual=" << residual << '\n';
   }
 }
+// Flat patches of 16x8x8 cells on 80x56x8 root cells: with 5 and 7 patches per axis the merging
+// of the one-cell patches must not stop early (it did at more than 128 rows).
+void OddRoots(int rank, int ranks) {
+  CompositeDomain domain;
+  domain.ndim = 3; domain.root_counts = {80,56,8}; domain.isolated_z = true;
+  std::vector<GravityPatch> patches;
+  for (int y = 0; y < 7; ++y) for (int x = 0; x < 5; ++x) {
+    GravityPatch p;
+    p.lo = {Real(x)/5,Real(y)/7,0}; p.hi = {Real(x+1)/5,Real(y+1)/7,1};
+    p.cells = {16,8,8}; p.gid = patches.size(); p.owner = p.gid%ranks;
+    patches.push_back(p);
+  }
+  auto extended = BuildVacuumMesh(patches,domain,ranks);
+  auto system = BuildGeometricHierarchy(extended.patches,extended.domain,rank,ranks,true,true);
+  const auto rows = system.hierarchy.matrices.back().global_rows;
+  Check(rows <= 128,"the coarsening of odd root counts stopped early");
+  if (rank == 0) std::cout << "odd roots 80x56x8: " << system.hierarchy.matrices.size()
+                           << " levels, " << rows << " rows on the last\n";
+}
 }  // namespace
 
-int main(int argc, char **argv) {
-#if MPI_PARALLEL_ENABLED
-  int provided;
-  MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
-  Check(provided >= MPI_THREAD_FUNNELED,"MPI thread support unavailable");
-#endif
-  Kokkos::initialize(argc,argv);
-  int rank = 0, ranks = 1, status = 0;
-#if MPI_PARALLEL_ENABLED
-  MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
-#endif
-  try {
-    std::cout << std::setprecision(17);
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::SGCoarseGridUnit()
+
+void ProblemGenerator::SGCoarseGridUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("sg_coarse_grid", [] {
+    const int rank = global_variable::my_rank, ranks = global_variable::nranks;
     RankChecks(rank);
     VacuumMean(rank,ranks,false,1);
     VacuumMean(rank,ranks,true,1);
     VacuumMean(rank,ranks,true,.25);
-    if (rank == 0) std::cout << "gravity coarse-grid checks PASS\n";
-  } catch (const std::exception &error) {
-    std::cerr << "rank " << rank << ": " << error.what() << '\n'; status = 1;
-#if MPI_PARALLEL_ENABLED
-    MPI_Abort(MPI_COMM_WORLD,status);
-#endif
-  }
-  Kokkos::finalize();
-#if MPI_PARALLEL_ENABLED
-  MPI_Finalize();
-#endif
-  return status;
+    // 3 and 5 root patches per axis, a tall patch next to 8-cell exterior tiles
+    VacuumMean(rank,ranks,true,1,{24,40,16});
+    VacuumMean(rank,ranks,true,1,{40,24,32},{8,8,32});
+    OddRoots(rank,ranks);
+  });
 }
+#endif  // SINGLE_PRECISION_ENABLED

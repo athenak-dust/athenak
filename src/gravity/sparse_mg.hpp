@@ -16,8 +16,10 @@
 #endif
 
 namespace gravity {
-
 using GlobalIndex = std::int64_t;
+// Largest coarsest level of the direct solve on rank zero (the geometric setup aims at <= 128
+// rows and stops above only where the patches cannot merge any further).
+constexpr GlobalIndex kMaxTerminalRows = 512;
 
 // Legacy reference input with global host setup data. Iteration retains only local
 // rows/vectors. The distributed production interface below avoids this global input.
@@ -226,7 +228,7 @@ class SparseMultigrid {
   bool ProjectionFusion() const;
   // Complete current-phase V-cycle: independent compact A and P dependency
   // lists, unchanged physical child-sum R, and current terminal factorization.
-  // Terminal ownership must contain <=128 global rows. No fine host CSR retained.
+  // The terminal level has at most kMaxTerminalRows global rows. No fine host CSR retained.
   void ConfigureHierarchyPhaseRows(const std::vector<std::vector<int>> &a_rows,
                                   const std::vector<std::vector<int>> &p_rows);
   // further operators updated after the hierarchy, in the given order (the force and

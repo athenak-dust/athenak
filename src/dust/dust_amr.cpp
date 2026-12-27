@@ -1811,6 +1811,7 @@ void DustGasDrag::LogRankClouds() {
 void DustGasDrag::RebuildAfterRegrid(Driver *pdrive, ParameterInput *pin) {
   ProfLaps laps;   // fenced phases (only with <dust>/amr_profile)
   ++gravity_mass_epoch;   // a new mesh (the gravity field is rebuilt anyway)
+  center_strips.built = false;   // (built again when the next stage needs them)
   const bool oo = (smr_transfer_mode == DustSMRTransfer::instant_switch);
   if (smr_transfer_mode != DustSMRTransfer::refinable_cloud && !oo) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl

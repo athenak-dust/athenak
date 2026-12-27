@@ -1031,6 +1031,20 @@ void ProblemGenerator::CallProblemGenerator(ParameterInput *pin, bool is_restart
     GaussLegendre(pin, is_restart);
   } else if (pgen_fun_name.compare("prolong_amp_unit") == 0) {
     ProlongAmpUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("dust_refine_tags") == 0) {
+    DustRefineTagsUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("particle_counts") == 0) {
+    ParticleCountsUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("sg_coarse_grid") == 0) {
+    SGCoarseGridUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("sg_geometry") == 0) {
+    SGGeometryUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("sg_phase_update") == 0) {
+    SGPhaseUpdateUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("sg_slab_window") == 0) {
+    SGSlabWindowUnit(pin, is_restart);
+  } else if (pgen_fun_name.compare("sg_solver_scaling") == 0) {
+    SGSolverScalingUnit(pin, is_restart);
 
   } else {
     // name not set on command line or input file, print warning and quit

@@ -4,19 +4,23 @@
 // Licensed under the 3-clause BSD License (the "LICENSE")
 //========================================================================================
 //! \file dust_solver.cpp
-//! \brief Matrix-free coupled particle-mesh drag solvers on a periodic uniform mesh.
+//! \brief Matrix-free coupled particle-mesh drag solvers of point particles.
 //!
 //! For each velocity component the backward-Euler stage Schur complement is
 //!
 //!   A = diag(rho_g) + G^T diag(m_p*c_p/V) G,
 //!   b = momentum_g + G^T diag(m_p*c_p/V) v_p,
 //!
-//! where c_p=a/(t_stop,p+a).  Matching PMWeights in G and G^T makes A SPD on a periodic
-//! mesh.  In a 3-D shearing box or with physical x3 faces (dc1 / dc2 only) the operator is the
-//! kick's own: the gather reads the ghost cells of the stage's u* exchange (shear collection, x3
-//! values) and the deposit goes through the stage's deposit remap, which are not transposes of
-//! each other; the defect correction needs only that its operator is the one of the kick and the
-//! back-reaction (dust_imex3d_dc.cpp: the same check as for the clouds).  Ordinary
+//! where c_p=a/(t_stop,p+a), m_p and V are the particle's mass and cell volume, and G is the
+//! NGP, CIC or TSC gather of <dust>/deposit.  This form, with the same PMWeights in G and G^T,
+//! holds on a periodic uniform mesh: A is then SPD, which pcg needs.  In a 3-D shearing box,
+//! with physical x3 faces or on a refined mesh (dc1 / dc2 only) the operator is the kick's own:
+//! the gather reads the ghost cells of the stage's u* exchange (restriction, shear collection,
+//! prolongation, x3 values) and the deposit goes through the stage's deposit remap (ghost cells
+//! to the leaves), which are not transposes of each other; next to a coarser block the limited
+//! slopes of the prolongation also make it nonlinear.  A fixed point of the sweeps solves the
+//! coupled system of the stage, but a single sweep may increase the residual.  What is needed is
+//! that the operator is the one of the kick and the back-reaction (dust_imex3d_dc.cpp: the same check as for the clouds).  Ordinary
 //! operator applications are non-mutating.  Fixed defect-correction sweeps explicitly
 //! update the provisional gas-velocity field; particle velocities and gas momentum are
 //! changed only later by GatherKickPMBR and ApplyPMBR after that field has been accepted.
@@ -33,6 +37,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <string>
 
 #include "athena.hpp"
 #include "driver/driver.hpp"
@@ -106,8 +112,8 @@ void DustGasDrag::CompleteAddExchange(DvceArray5D<Real> &field) {
 
 //----------------------------------------------------------------------------------------
 //! The ghost cells of the operator's field as the stage fills those of u*: the plain copy
-//! exchange on a periodic mesh, else (3-D shearing box, physical x3 faces) the blocking version
-//! of the stage's u* exchange with the shear collection and the x3 values.
+//! exchange on a periodic uniform mesh, else (3-D shearing box, physical x3 faces, refined mesh)
+//! the blocking version of the stage's u* exchange with all its steps.
 
 void DustGasDrag::PointCopyExchange(DvceArray5D<Real> &field) {
   if (point_dc_general) {
@@ -139,7 +145,8 @@ void DustGasDrag::PointOperatorParticles(DvceArray5D<Real> &field, DvceArray5D<R
   auto &field_ = field;
   auto &result_ = result;
   // the gas of the IMEX stage in its t^n frame: the y weights at y + sh x, as the deposit and the
-  // kick (ImplicitShearShift; 0 without a 3-D shearing box: y + 0 x = y exactly)
+  // kick (ImplicitShearShift; 0 without a 3-D shearing box: y + 0 x = y exactly); the stage's
+  // deposit has checked that these stencils stay in the halo (PMCheckHalo)
   const Real sh = dc_point_sh_;
   const bool keep = (gath != nullptr);
   if (keep && (gath->extent_int(0) < npart || gath->extent_int(1) != 3)) {
@@ -260,6 +267,120 @@ void DustGasDrag::ApplyCoupledOperatorImpl(DvceArray5D<Real> &field,
     });
   }
   ++solver_applya_count;
+}
+
+//----------------------------------------------------------------------------------------
+//! The residual r = b - A u* of the coupled system, printed on rank 0: the volume-weighted rms and
+//! the maximum of |r|/(rho + Q) over cells and components (velocity units).  kick = false: work =
+//! A u* after k sweeps.  kick = true: work = the kick's impulse deposit after its exchange, with
+//! which r = work - (rho u* - momentum): the same residual if the sweeps' operator is the kick's.
+//! It is then also compared cell by cell and component by component with the residual of the
+//! last operator application (solver_ap = A u*): the largest difference (diff), and the
+//! rounding unit of the largest sum of the terms of a cell (eps), both in velocity units.
+
+bool DustGasDrag::PointDcDiagActive() const {
+  return drag_diagnostic_interval > 0 && back_reaction && !UsesRefinableClouds() &&
+         coupling == DustCoupling::imex &&
+         (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2) &&
+         (pmy_pack->pmesh->ncycle % drag_diagnostic_interval) == 0;
+}
+
+void DustGasDrag::PointDcResidual(DvceArray5D<Real> &work, const bool kick, const int stage,
+                                  const int k) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int ncells = pmy_pack->nmb_thispack*nx3*nx2*nx1;
+  const bool three_d = pmy_pack->pmesh->three_d;
+  auto &mbsize = pmy_pack->pmb->mb_size;
+  auto &u0 = pmy_pack->phydro->u0;
+  auto &qdep_ = qdep;
+  auto &x = ustar;
+  auto wk = work;
+  auto ax = solver_ap;
+  const Real unit = std::numeric_limits<Real>::epsilon();
+  Real sum = 0.0, vtot = 0.0, big = 0.0, diff = 0.0, scale = 0.0;
+  Kokkos::parallel_reduce("dust_dc_residual", Kokkos::RangePolicy<>(DevExeSpace(), 0, ncells),
+  KOKKOS_LAMBDA(const int idx, Real &s, Real &v, Real &b, Real &e, Real &n) {
+    int m = idx;
+    const int ii = is + m % nx1; m /= nx1;
+    const int jj = js + m % nx2; m /= nx2;
+    const int kk = ks + m % nx3; m /= nx3;
+    Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+    if (three_d) vol *= mbsize.d_view(m).dx3;
+    const Real rho = u0(m,IDN,kk,jj,ii);
+    const Real pinv = 1.0/(rho + qdep_(m,0,kk,jj,ii));
+    for (int d=0; d<3; ++d) {
+      const Real r = pinv*(kick ?
+          wk(m,d,kk,jj,ii) - (rho*x(m,d,kk,jj,ii) - u0(m,IM1+d,kk,jj,ii)) :
+          u0(m,IM1+d,kk,jj,ii) + qdep_(m,1+d,kk,jj,ii) - wk(m,d,kk,jj,ii));
+      s += vol*r*r;
+      b = fmax(b, fabs(r));
+      if (kick) {   // (the momentum of the gas is in both residuals)
+        const Real t[4] = {wk(m,d,kk,jj,ii), rho*x(m,d,kk,jj,ii), qdep_(m,1+d,kk,jj,ii),
+                           ax(m,d,kk,jj,ii)};
+        const Real c = fabs((t[0] - t[1]) - (t[2] - t[3]));
+        e = fmax(e, pinv*c);
+        n = fmax(n, unit*pinv*(fabs(t[0]) + fabs(t[1]) + fabs(t[2]) + fabs(t[3])));
+      }
+    }
+    v += vol;
+  }, Kokkos::Sum<Real>(sum), Kokkos::Sum<Real>(vtot), Kokkos::Max<Real>(big),
+     Kokkos::Max<Real>(diff), Kokkos::Max<Real>(scale));
+#if MPI_PARALLEL_ENABLED
+  Real sv[2] = {sum, vtot};
+  MPI_Allreduce(MPI_IN_PLACE, sv, 2, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  Real mx[3] = {big, diff, scale};
+  MPI_Allreduce(MPI_IN_PLACE, mx, 3, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+  sum = sv[0]; vtot = sv[1]; big = mx[0]; diff = mx[1]; scale = mx[2];
+#endif
+  if (global_variable::my_rank == 0) {
+    const auto prec = std::cout.precision(10);
+    std::cout << "# DUST_DC_DIAG cycle=" << pmy_pack->pmesh->ncycle << " stage=" << stage
+              << (kick ? " kick" : " sweeps=" + std::to_string(k)) << " rms="
+              << std::sqrt(sum/vtot) << " max=" << big;
+    if (kick) std::cout << " diff=" << diff << " eps=" << scale;
+    std::cout << std::endl;
+    std::cout.precision(prec);
+  }
+}
+
+void DustGasDrag::PointMomentum(const bool impulse, double sum[4]) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int ncells = pmy_pack->nmb_thispack*nx3*nx2*nx1;
+  const bool three_d = pmy_pack->pmesh->three_d;
+  auto &mbsize = pmy_pack->pmb->mb_size;
+  auto &u0 = pmy_pack->phydro->u0;
+  auto dm = dmom;
+  auto pr = pmy_pack->ppart->prtcl_rdata;
+  const int npart = pmy_pack->ppart->nprtcl_thispack;
+  for (int d=0; d<4; ++d) sum[d] = 0.0;
+  for (int d=0; d<3; ++d) {
+    double g = 0.0, ga = 0.0, p = 0.0, pa = 0.0;
+    Kokkos::parallel_reduce("dust_dc_gas_momentum", Kokkos::RangePolicy<>(DevExeSpace(), 0, ncells),
+    KOKKOS_LAMBDA(const int idx, double &a, double &b) {
+      int m = idx;
+      const int i = is + m % nx1; m /= nx1;
+      const int j = js + m % nx2; m /= nx2;
+      const int k = ks + m % nx3; m /= nx3;
+      double vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
+      if (three_d) vol *= mbsize.d_view(m).dx3;
+      a += vol*(u0(m,IM1+d,k,j,i) + (impulse ? dm(m,d,k,j,i) : 0.0));
+      b += vol*fabs(u0(m,IM1+d,k,j,i));
+    }, Kokkos::Sum<double>(g), Kokkos::Sum<double>(ga));
+    Kokkos::parallel_reduce("dust_dc_dust_momentum", Kokkos::RangePolicy<>(DevExeSpace(), 0, npart),
+    KOKKOS_LAMBDA(const int n, double &a, double &b) {
+      a += pr(IPM,n)*pr(IPVX+2*d,n);
+      b += pr(IPM,n)*fabs(pr(IPVX+2*d,n));
+    }, Kokkos::Sum<double>(p), Kokkos::Sum<double>(pa));
+    sum[d] = g + p;
+    sum[3] += ga + pa;
+  }
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, sum, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
 }
 
 //----------------------------------------------------------------------------------------
@@ -544,8 +665,17 @@ TaskStatus DustGasDrag::SolveCoupledStage(Driver *pdrive, int stage) {
     // deliberately accepted after its second sweep without a residual reduction or a
     // PCG fallback, giving a deterministic two-ApplyA production cost.
     // (point_dc_sweeps: 1 / 2 for dc1 / dc2, N with the hidden test_dc_nsweeps = N)
+    const bool diag=PointDcDiagActive();
     for (int sweep=0;sweep<point_dc_sweeps;++sweep) {
+      if (diag) {   // (the operator does not change the active cells of x)
+        ApplyCoupledOperator(x,ap,a_dt);
+        PointDcResidual(ap,false,stage,sweep);
+      }
       ApplyDefectCorrection(x,ap,a_dt);
+    }
+    if (diag) {
+      ApplyCoupledOperator(x,ap,a_dt);
+      PointDcResidual(ap,false,stage,point_dc_sweeps);
     }
   } else if (drag_solver == DustDragSolver::pcg) {
     solver_last_iterations=StrictPCG(a_dt,false);

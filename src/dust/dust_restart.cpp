@@ -54,7 +54,8 @@
 //! number.  The dust records of a section are its rank's (the tag counter differs by rank) and
 //! include rank_blocks (rank, first gid, number of blocks).  A run on as many ranks with the
 //! same blocks per rank takes its own section back exactly; any other run reads all sections,
-//! keeps the particles of its blocks, takes the records of section 0 and starts the tag counter
+//! keeps the particles of its blocks, takes the records of section 0 (the smallest particle time
+//! step of all sections, and the sums of the per-rank history counters) and starts the tag counter
 //! anew.  Files without the section (written before this, or by runs without particles) are
 //! still readable by runs without particles.
 //!
@@ -75,6 +76,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -494,8 +496,10 @@ Section ParseSection(const std::vector<char> &buf, const int nsec, const int nrd
   s.rows = buf.data() + at + s.nstate;
   return s;
 }
-// the record rank_blocks of a section's dust records (false if there is none)
-bool RankBlocks(const char *p, const std::int32_t nbytes, std::int32_t rb[3]) {
+// copy the record `name` of size bytes from a section's dust records to out (false if there is
+// none: an older file)
+bool FindRecord(const char *p, const std::int32_t nbytes, const char *name, void *out,
+                const std::size_t size) {
   std::size_t at = 0;
   while (at + 16 + sizeof(std::int32_t) <= static_cast<std::size_t>(nbytes)) {
     char key[17] = {0};
@@ -503,11 +507,16 @@ bool RankBlocks(const char *p, const std::int32_t nbytes, std::int32_t rb[3]) {
     std::int32_t n = 0;
     std::memcpy(&n, p + at + 16, sizeof(n));
     if (n < 0) return false;
-    if (std::string(key) == "rank_blocks" && n == static_cast<std::int32_t>(3*sizeof(std::int32_t))) {
-      std::memcpy(rb, p + at + 16 + sizeof(n), 3*sizeof(std::int32_t));
+    const std::size_t next = at + 16 + sizeof(n) + static_cast<std::size_t>(n);
+    if (next > static_cast<std::size_t>(nbytes)) return false;
+    if (std::string(key) == name) {
+      if (static_cast<std::size_t>(n) != size) {
+        Broken("dust record " + std::string(name) + " has an unexpected size");
+      }
+      std::memcpy(out, p + at + 16 + sizeof(n), size);
       return true;
     }
-    at += 16 + sizeof(n) + static_cast<std::size_t>(n);
+    at = next;
   }
   return false;
 }
@@ -537,8 +546,8 @@ void UnpackParticleRestart(MeshBlockPack *pmbp, const int nsec,
     const Section s = ParseSection(own, nsec, nrdata, nidata);
     std::int32_t rb[3];
     // one rank: also files written before rank_blocks existed
-    if (nranks == 1 || (RankBlocks(s.state, s.nstate, rb) && rb[0] == me && rb[1] == gids &&
-                        rb[2] == nmb)) {
+    if (nranks == 1 || (FindRecord(s.state, s.nstate, "rank_blocks", rb, sizeof(rb)) &&
+                        rb[0] == me && rb[1] == gids && rb[2] == nmb)) {
       exact = 1;
     }
   }
@@ -587,12 +596,26 @@ void UnpackParticleRestart(MeshBlockPack *pmbp, const int nsec,
     if (pmbp->pdust != nullptr) pmbp->pdust->ApplyRestartOrder(true);
   } else {
     std::vector<char> buf;
+    // per-rank quantities: the particle time step is the smallest of all sections (a step of the
+    // whole mesh; the first step after the restart uses it), the history counters are summed (on
+    // rank 0 only, since the history adds the ranks).  cloud_resample_pass also differs by rank
+    // (a rank without particles skips a pass); it is only counted, so section 0's value stays
+    dtnew = std::numeric_limits<Real>::max();
+    std::uint64_t nres = 0, nsp[4] = {0, 0, 0, 0}, nco[4] = {0, 0, 0, 0};
     for (int k=0; k<nsec; ++k) {
       if (k == me && !own.empty()) {buf.swap(own);} else {read(k, buf);}
       const Section s = ParseSection(buf, nsec, nrdata, nidata);
-      if (k == 0) {
-        if (pmbp->pdust != nullptr) pmbp->pdust->UnpackRestartState(s.state, s.nstate, false);
-        dtnew = s.dtnew;
+      if (k == 0 && pmbp->pdust != nullptr) {
+        pmbp->pdust->UnpackRestartState(s.state, s.nstate, false);
+      }
+      dtnew = std::min(dtnew, s.dtnew);
+      std::uint64_t v[4];
+      if (FindRecord(s.state, s.nstate, "resample", v, 2*sizeof(v[0]))) nres += v[1];
+      if (FindRecord(s.state, s.nstate, "split", v, sizeof(v))) {
+        for (int c=0; c<4; ++c) nsp[c] += v[c];
+      }
+      if (FindRecord(s.state, s.nstate, "coarsen_n", v, sizeof(v))) {
+        for (int c=0; c<4; ++c) nco[c] += v[c];
       }
       take(s, false);
     }
@@ -601,6 +624,16 @@ void UnpackParticleRestart(MeshBlockPack *pmbp, const int nsec,
     // (version 2, record tag_state of section 0, the same in all), version 1 from the largest
     // live tag
     if (pmbp->pdust != nullptr) {
+      auto *pd = pmbp->pdust;
+      const std::uint64_t w = (me == 0) ? 1 : 0;
+      pd->cloud_resample_removed = w*nres;
+      pd->cloud_split_count = w*nsp[1];
+      pd->cloud_merge_count = w*nsp[2];
+      pd->cloud_lobe_split_count = w*nsp[3];
+      pd->cloud_coarsen_events = w*nco[0];
+      pd->cloud_coarsen_in = w*nco[1];
+      pd->cloud_coarsen_reject = w*nco[2];
+      pd->cloud_far_release = w*nco[3];
       pmbp->pdust->cloud_next_tag_set = false;
       pmbp->pdust->cloud_next_tag = 0;
       pmbp->pdust->ApplyRestartOrder(false);   // (another layout: the index is rebuilt)

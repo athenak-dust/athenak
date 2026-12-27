@@ -49,6 +49,7 @@ class OrbitalAdvection {
   int nrow;                 // ng + maxjshift: rows exchanged at the receiver's resolution
   DvceArray3D<Real> msend[2], mrecv[2];   // mixed-level data (m, subface, flat) for MPI
   DvceArray3D<Real> fsend[2], frecv[2];   // remap fluxes through mixed faces (m, subface, flat)
+  bool reuse_mpi_buffers;                 // keep these while large enough (bvals/mpi_buffer.hpp)
   DvceArray5D<Real> fown;                 // (m, v, n, k, i): own remap flux at mixed faces
 #if MPI_PARALLEL_ENABLED
   MPI_Request *msreq[2], *mrreq[2], *fsreq[2], *frreq[2];   // index 4*m + subface

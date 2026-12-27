@@ -1,0 +1,102 @@
+# Stratified dust layer of point particles (Stokes number 2e-4, dust-rich) in a shearing box.
+# Used by tst/compare_builds.py.
+
+<job>
+basename = dust_points_shear
+
+<output1>
+file_type = hst
+dt = 0.001
+data_format = %.17e
+
+<output2>
+file_type = bin
+variable = hydro_w
+dt = 0.008
+
+<output3>
+file_type = rst
+dt = 0.008
+
+<output4>
+file_type = phst
+dt = 0.001
+
+<mesh>
+nghost = 4
+nx1 = 64
+x1min = -0.1
+x1max = 0.1
+ix1_bc = shear_periodic
+ox1_bc = shear_periodic
+
+nx2 = 32
+x2min = -0.05
+x2max = 0.05
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 32
+x3min = -0.05
+x3max = 0.05
+ix3_bc = user
+ox3_bc = user
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+nx3 = 16
+
+<time>
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim = -1
+tlim = 0.016
+ndiag = 1
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver = hllc
+
+<hydro_srcterms>
+const_accel = true
+const_accel_val = 0.1
+const_accel_dir = 1
+
+<shearing_box>
+qshear = 1.5
+omega0 = 1.0
+stratified = true
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+nspecies = 1
+stokes_1 = 2.0e-4
+Z_1 = 0.2
+ppc_1 = 2
+back_reaction = true
+deposit = tsc
+dt_cfl = 0.5
+coupling = imex
+drag_solver = local
+particle_x3_bc = outflow
+
+<problem>
+cloud_root_random = true
+root_placement = random
+pgen_name = dust_si_strat
+user_hist = true
+rho0 = 1.0
+etavk = 0.05
+H_p_1 = 0.01
+stratified_dust_sampling = gaussian
+nsh_vertical = true
+vertical_bc = li2018
+random_seed = 3
+dust_moments_hist = true

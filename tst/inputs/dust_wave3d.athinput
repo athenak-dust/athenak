@@ -1,0 +1,89 @@
+# Damped dusty wave with 3-D refinable clouds and implicit drag (imex2+), no rotation.
+# mesh_refinement/refinement = none or static (the half x1 > 0 on level 1).
+
+<job>
+basename = dust_wave3d
+
+<output1>
+file_type = hst
+dt = 0.1
+data_format = %.16e
+
+<output2>
+file_type = phst
+dt = 0.1
+
+<mesh>
+nghost = 4
+nx1 = 16
+x1min = -0.5
+x1max = 0.5
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2 = 8
+x2min = -0.25
+x2max = 0.25
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 8
+x3min = -0.25
+x3max = 0.25
+ix3_bc = periodic
+ox3_bc = periodic
+
+<meshblock>
+nx1 = 8
+nx2 = 8
+nx3 = 8
+
+<mesh_refinement>
+refinement = none
+
+<refined_region1>
+level = 1
+x1min = 0
+x1max = 0.5
+x2min = -0.25
+x2max = 0.25
+x3min = -0.25
+x3max = 0.25
+
+<time>
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.2
+tlim = 0.1
+ndiag = 100
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1
+reconstruct = wenoz
+rsolver = hlle
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+coupling = imex
+nspecies = 1
+tau_s_1 = 0.1
+epsilon_1 = 1       # dust-to-gas ratio
+ppc_1 = 1           # particles per cell
+back_reaction = true
+deposit = tsc
+drag_solver = local
+amr_pic = refinable_cloud
+cloud_merge = false
+cloud_resample = false
+
+<problem>
+pgen_name = dusty_wave_amr
+user_hist = true
+rho0 = 1
+cloud_root_random = true  # root parents split to the leaves as refinable clouds
+root_placement = lattice  # root parents on a lattice
+amp = 1e-6  # gas velocity amplitude, in units of cs

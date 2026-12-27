@@ -31,6 +31,7 @@
 #include "globals.hpp"
 #include "mesh/mesh.hpp"
 #include "bvals/bvals.hpp"
+#include "bvals/mpi_buffer.hpp"
 #include "shearing_box.hpp"
 #include "remap_fluxes.hpp"
 
@@ -220,12 +221,8 @@ void ShearingBoxCC::PlanFluxMatch() {
       static_cast<int>(fbuf.extent(1)) != nvar_) {
     Kokkos::realloc(fbuf, std::max(1, nfrecv), nvar_, nk, nbuf);
   }
-  if (static_cast<int>(fsendflat.extent(0)) < std::max(1, soff)) {
-    Kokkos::realloc(fsendflat, std::max(1, soff));
-  }
-  if (static_cast<int>(frecvflat.extent(0)) < std::max(1, roff)) {
-    Kokkos::realloc(frecvflat, std::max(1, roff));
-  }
+  GrowMPIBuffer(fsendflat, std::max(1, soff), reuse_mpi_buffers);
+  GrowMPIBuffer(frecvflat, std::max(1, roff), reuse_mpi_buffers);
 #if MPI_PARALLEL_ENABLED
   const int nmsg = static_cast<int>(fmsg_rank.size());
   if (nfreq_ < nmsg) {
@@ -595,12 +592,8 @@ void ShearingBoxCC::PlanFluxPair() {
     Kokkos::realloc(qacc, std::max(1, nmb), 2, nvar_ + 2, nx3, nx2);
     Kokkos::realloc(qnew, std::max(1, nmb), 2, nvar_, nx3, nx2);
   }
-  if (static_cast<int>(qsendflat.extent(0)) < std::max(1, soff)) {
-    Kokkos::realloc(qsendflat, std::max(1, soff));
-  }
-  if (static_cast<int>(qrecvflat.extent(0)) < std::max(1, roff)) {
-    Kokkos::realloc(qrecvflat, std::max(1, roff));
-  }
+  GrowMPIBuffer(qsendflat, std::max(1, soff), reuse_mpi_buffers);
+  GrowMPIBuffer(qrecvflat, std::max(1, roff), reuse_mpi_buffers);
 #if MPI_PARALLEL_ENABLED
   const int nmsg = static_cast<int>(qmsg_rank.size());
   if (nqreq_ < nmsg) {

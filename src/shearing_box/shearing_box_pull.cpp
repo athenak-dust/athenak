@@ -40,6 +40,7 @@
 #include "mesh/mesh.hpp"
 #include "mesh/prolongation.hpp"
 #include "bvals/bvals.hpp"
+#include "bvals/mpi_buffer.hpp"
 #include "shearing_box.hpp"
 #include "remap_fluxes.hpp"
 #include "pull_slope.hpp"
@@ -330,12 +331,8 @@ void ShearingBox::PlanPull() {
       static_cast<int>(pbuf.extent(1)) != nvar_pull) {
     Kokkos::realloc(pbuf, std::max(1, nprecv), nvar_pull, nb3, ng, nb1);
   }
-  if (static_cast<int>(psendflat.extent(0)) < std::max(1, soff)) {
-    Kokkos::realloc(psendflat, std::max(1, soff));
-  }
-  if (static_cast<int>(precvflat.extent(0)) < std::max(1, roff)) {
-    Kokkos::realloc(precvflat, std::max(1, roff));
-  }
+  GrowMPIBuffer(psendflat, std::max(1, soff), reuse_mpi_buffers);
+  GrowMPIBuffer(precvflat, std::max(1, roff), reuse_mpi_buffers);
 #if MPI_PARALLEL_ENABLED
   const int nmsg = static_cast<int>(pmsg_rank.size());
   if (npreq_ < nmsg) {

@@ -65,6 +65,7 @@ class ShearingBox {
   Real qshear, omega0;             // Copies needed for all SB funcs
   bool shearing_box_r_phi;         // NOT YET IMPLEMENTED
   bool is_stratified;              // true for stratified shearing box
+  bool reuse_mpi_buffers;          // headroom of the flat buffers (bvals/mpi_buffer.hpp)
 
   // data buffers for shearing box BCs.  Only two x1-faces get sheared
   // Use separate variables for ix1/ox1 since number of MBs on each face can be different
@@ -122,7 +123,7 @@ class ShearingBox {
   DualArray1D<Real> precv_eps;  // fraction of the shift of each receiver
   int nprecv = 0;
   DvceArray5D<Real> pbuf;       // (receiver, v, z rows, depth, y rows)
-  DvceArray1D<Real> psendflat, precvflat;
+  DvceArray1D<Real> psendflat{"shear_psend", 0}, precvflat{"shear_precv", 0};
 #if MPI_PARALLEL_ENABLED
   MPI_Comm comm_pull;
   MPI_Request *psreq_ = nullptr, *prreq_ = nullptr;
@@ -231,7 +232,7 @@ class ShearingBoxCC : public ShearingBox {
   DualArray1D<Real> frecv_eps;
   int nfrecv = 0;
   DvceArray4D<Real> fbuf;       // receiver strips (m, v, k, nx2 + 6 rows)
-  DvceArray1D<Real> fsendflat, frecvflat;
+  DvceArray1D<Real> fsendflat{"shear_fsend", 0}, frecvflat{"shear_frecv", 0};
 #if MPI_PARALLEL_ENABLED
   MPI_Request *fsreq_ = nullptr, *frreq_ = nullptr;
   int nfreq_ = 0;
@@ -251,7 +252,7 @@ class ShearingBoxCC : public ShearingBox {
   // (m, face, nvar+2, k, j): sum of contributions, then the covered fraction and its
   // first moment in x2; qnew the replaced fluxes before they are copied back
   DvceArray5D<Real> qacc, qnew;
-  DvceArray1D<Real> qsendflat, qrecvflat;
+  DvceArray1D<Real> qsendflat{"shear_qsend", 0}, qrecvflat{"shear_qrecv", 0};
 #if MPI_PARALLEL_ENABLED
   MPI_Comm comm_qflx;
   MPI_Request *qsreq_ = nullptr, *qrreq_ = nullptr;

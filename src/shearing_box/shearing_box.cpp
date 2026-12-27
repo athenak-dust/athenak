@@ -23,6 +23,7 @@
 #include "mhd/mhd.hpp"
 #include "shearing_box.hpp"
 #include "dust/dust_input.hpp"
+#include "bvals/mpi_buffer.hpp"
 
 //----------------------------------------------------------------------------------------
 //! ShearingBox base class constructor
@@ -36,6 +37,7 @@ ShearingBox::ShearingBox(MeshBlockPack *ppack, ParameterInput *pin) :
   qshear = pin->GetReal("shearing_box","qshear");
   omega0 = pin->GetReal("shearing_box","omega0");
   is_stratified = pin->GetOrAddBoolean("shearing_box","stratified",false);
+  reuse_mpi_buffers = ReuseMPIBuffers(pin, ppack->pmesh);
   // face_levels: the blocks on the x1 faces may change level along x2: their x1 ghost
   // zones are collected from the opposite face (PlanPull).  Only across shear-periodic x1
   // faces.  PlanPull picks the receivers by position (the blocks on the x1

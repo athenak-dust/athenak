@@ -10,7 +10,7 @@
 //! in rank order, from the counts of the ranks (Mesh::nprtcl_eachrank).  A rank holds fewer
 //! than 2^31 particles (int counts and int indices into its particle arrays); all ranks together
 //! may hold more, so both sums are 64-bit.  Header only, no dependencies
-//! (tst/test_suite/particles/particle_counts.cpp checks it).
+//! (pgen/unit_tests/particle_counts.cpp checks it).
 
 #include <cstdint>
 

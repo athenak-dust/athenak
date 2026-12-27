@@ -43,7 +43,9 @@ struct VacuumMesh {
 // by the composite operator, rather than rebuilding the exterior with shear phase.
 //
 // Initial explicit production constraints (violations throw): ndim=3, isolated_z;
-// physical root counts powers-of-two >=8; physical patch counts powers-of-two >=8;
+// physical root counts multiples of 8 (the coarsest exterior tile is their largest common
+// 8 2^k: a small one, e.g. 8 for counts of 40, costs more exterior cells); physical patch
+// counts powers-of-two >=8;
 // common root-cell aspect ratio, isotropic dyadic refinement, and patch bounds
 // aligned to 8-cell tiles at that patch's resolution. Physical neighbors must
 // already be2:1 in unshifted geometry, because source refinement is forbidden.

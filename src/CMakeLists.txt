@@ -90,6 +90,7 @@ add_executable(
         dust/dust_leaf.cpp
         dust/dust_cloud3d.cpp
         dust/dust_imex3d.cpp
+        dust/dust_center.cpp
         dust/dust_imex3d_dc.cpp
         dust/dust_gravity.cpp
         dust/dust_gravity_points.cpp
@@ -218,6 +219,13 @@ add_executable(
         pgen/unit_tests/eos_compose.cpp
         pgen/unit_tests/gauss_legendre.cpp
         pgen/unit_tests/prolong_amp_unit.cpp
+        pgen/unit_tests/dust_refine_tags.cpp
+        pgen/unit_tests/particle_counts.cpp
+        pgen/unit_tests/sg_coarse_grid.cpp
+        pgen/unit_tests/sg_geometry.cpp
+        pgen/unit_tests/sg_phase_update.cpp
+        pgen/unit_tests/sg_slab_window.cpp
+        pgen/unit_tests/sg_solver_scaling.cpp
 
         radiation/radiation.cpp
         radiation/radiation_fluxes.cpp

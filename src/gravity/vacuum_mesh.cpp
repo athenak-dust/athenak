@@ -191,13 +191,13 @@ VacuumMesh BuildVacuumMesh(const std::vector<GravityPatch> &physical,
                           const CompositeDomain &domain,int nranks) {
   if (physical.empty() || nranks<=0 || domain.ndim!=3 || !domain.isolated_z)
     throw std::invalid_argument("Gravity vacuum requires3D isolated-z patches and ranks");
-  Point length{},root_width{}; double physical_volume=1.; int minimum_root=0;
+  Point length{},root_width{}; double physical_volume=1.;
   for (int d=0; d<3; ++d) {
     length[d]=domain.hi[d]-domain.lo[d];
-    if (!(length[d]>0.) || !std::isfinite(length[d]) || !PowerTwo(domain.root_counts[d]))
-      throw std::invalid_argument("Gravity vacuum root counts must be powers-of-two>=8");
+    if (!(length[d]>0.) || !std::isfinite(length[d]) ||
+        domain.root_counts[d]<kCells || domain.root_counts[d]%kCells!=0)
+      throw std::invalid_argument("Gravity vacuum root counts must be multiples of 8");
     root_width[d]=length[d]/domain.root_counts[d]; physical_volume*=length[d];
-    minimum_root=d==0 ? domain.root_counts[d] : std::min(minimum_root,domain.root_counts[d]);
   }
   if (!std::isfinite(static_cast<double>(domain.shear_offset)))
     throw std::invalid_argument("Gravity vacuum nonfinite shear offset");
@@ -248,12 +248,26 @@ VacuumMesh BuildVacuumMesh(const std::vector<GravityPatch> &physical,
       std::abs(area[1]-length[0]*length[1])>length[0]*length[1]*1.e-8)
     throw std::invalid_argument("Gravity vacuum physical volume/boundary coverage mismatch");
 
+  // the coarsest tile: 8 2^shift root cells, the largest that divides all three root counts
   int coarse_shift=0;
-  for (int n=minimum_root/kCells; n>1; n/=2) ++coarse_shift;
+  auto divides=[&domain](long long cells) {
+    for (int d=0; d<3; ++d) if (domain.root_counts[d]%cells!=0) return false;
+    return true;
+  };
+  while (divides(static_cast<long long>(kCells)<<(coarse_shift+1))) ++coarse_shift;
   Point tile{};
   for (int d=0; d<3; ++d) tile[d]=kCells*std::ldexp(root_width[d],coarse_shift);
   const double requested=2*std::max(length[0],length[1]);
-  const long long layers=static_cast<long long>(std::ceil(requested/tile[2]));
+  long long layers=static_cast<long long>(std::ceil(requested/tile[2]));
+  // Physical blocks taller than the tile stay aligned with the extended domain, so that the
+  // coarse levels can merge them (root counts that are powers of two keep their old padding).
+  if (!(PowerTwo(domain.root_counts[0]) && PowerTwo(domain.root_counts[1]) &&
+        PowerTwo(domain.root_counts[2]))) {
+    double tallest=0.;
+    for (const auto &p:physical) tallest=std::max(tallest,static_cast<double>(p.hi[2]-p.lo[2]));
+    const long long ratio=std::max(1LL,std::llround(tallest/tile[2]));
+    layers=(layers+ratio-1)/ratio*ratio;
+  }
   result.padding=layers*tile[2];
   result.domain.lo[2]-=result.padding; result.domain.hi[2]+=result.padding;
   result.domain.c1_z_interfaces.push_back(domain.lo[2]);

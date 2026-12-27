@@ -9,7 +9,7 @@
 //! \brief <problem>/refine_from: the tags of the children of a particle, nsplit*tag + k
 //! (k = 0 .. nsplit - 1), checked against the largest tag the run can hold before they are
 //! formed (no silent wrap-around of the 64-bit product).  Header only, no dependencies
-//! (tst/test_suite/dust/refine_tags.cpp checks it).
+//! (pgen/unit_tests/dust_refine_tags.cpp checks it).
 
 #include <cstdint>
 #include <limits>

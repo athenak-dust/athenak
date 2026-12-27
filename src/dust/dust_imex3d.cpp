@@ -490,9 +490,10 @@ void DustGasDrag::CloudCenterMass3D(Driver *pdrive, int stage) {
 // the gas the particles' actual impulse D_c (as PMBR alone does) leaves the gas with D_c - G_c, G_c =
 // rho (u*_c - u_c) the lumped change, which the light gas of a dust-dominated cell feels Q/rho times
 // amplified: the gas there ran away to tens of c_s in a collapsing clump (epsilon ~ 2e4).  Here the gas
-// receives G_c plus its mass share rho/(rho + Q) of the residual, and the clouds of the cell take the
-// rest: r_c = (D_c - G_c)/(rho + Q_c), gas += G_c + rho r_c, v_p += c_p sum_c W_cp r_c.  Total momentum
-// is exact; a gas-dominated cell (Q << rho) is unchanged.  dmom becomes the applied gas rate.
+// receives G_c plus g times its mass share rho/(rho + Q) of the residual, g = min(1 + Q/rho, K)
+// (ImexGasGain), and the clouds of the cell take the rest: r_c = (D_c - G_c)/(rho + Q_c),
+// gas += G_c + rho g r_c, v_p += c_p sum_c W_cp ds r_c.  Total momentum is exact; a gas-dominated cell
+// (Q << rho) is unchanged.  dmom becomes the applied gas rate.
 void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
   // the overlap split (center rule off): the function of both traversals
   if (!imex_resid_center) {CloudImplicitConsistencyOverlapT(leaf_traversal3d, pdrive, stage); return;}
@@ -530,6 +531,7 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
   const Real bs = imex_bsingle;
   const bool fmulti = cfloor && imex_floor_multi;
   auto qc = imex_qcen;
+  const Real kmax = imex_gas_amp;   // (hidden test_imex_residual_gas_cap: ImexGasGain)
   par_for("dust_imex_consistent_gas", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
     const Real rho = u0(m,IDN,k,j,i);
@@ -539,19 +541,21 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
     // the centered clouds' share of the dust residual (1 without the floor)
     // (the gather's mark uses the same call: unmarked = share 1 = no overlap part)
     const Real scen = cfloor ? FloorShare(qt, fmulti ? qc(m,1,k,j,i) : bs) : 1.0;
+    Real ds;
+    const Real gain = ImexGasGain(rho, q, kmax, ds);
     for (int c=0; c<3; ++c) {
       const Real g = rho*us(m,c,k,j,i) - u0(m,IM1+c,k,j,i);
       const Real r = (dm(m,c,k,j,i) - g)*inv;
-      Real dgas = g + rho*r;
-      Real rd = r;
+      Real dgas = g + rho*gain*r;
+      Real rd = ds*r;
       if (center) {
         // the dust share r q V of the cell to the clouds centered in it, per unit of their coupled
         // mass; a cell that is no cloud's center gives the whole residual to the gas (point path)
         if (qt > 0.0) {
-          rd = cfloor ? scen*r*q/qt : r*q/qt;
+          rd = cfloor ? scen*ds*r*q/qt : ds*r*q/qt;
         } else if (cfloor) {
           rd = 0.0;   // floor mode: the whole dust share by the overlap weights (below), the limit
-                      // of a cell whose centered mass goes to zero; the gas keeps its mass share
+                      // of a cell whose centered mass goes to zero; the gas keeps its part
         } else {
           dgas = dm(m,c,k,j,i);
           rd = 0.0;
@@ -561,7 +565,7 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
       dm(m,c,k,j,i) = dgas*inv_adt;
       res(m,c,k,j,i) = rd;
       // the rest of the dust share, per unit coupled mass of every cloud over the cell
-      if (cfloor) res(m,3+c,k,j,i) = (qt > 0.0) ? (1.0 - scen)*r : r;
+      if (cfloor) res(m,3+c,k,j,i) = (qt > 0.0) ? (1.0 - scen)*ds*r : ds*r;
     }
   });
   // the residual velocity of each cell back to its clouds, with the deposit's weights and frame
@@ -658,8 +662,8 @@ void DustGasDrag::CloudImplicitConsistency3D(Driver *pdrive, int stage) {
 //! traversal (CloudImplicitConsistency2D and the overlap branch of
 //! CloudImplicitConsistency3D, center rule off, written once): with G_c = rho (u*_c - u_c) the lumped
 //! change and D_c the kick's impulse deposit, r_c = (D_c - G_c)/(rho + Q_c); the gas takes
-//! G_c + rho r_c, every cloud v_p += c_p sum_c W_cp r_c with the weights of the Q deposit; the rates
-//! IPR* take dv / h as well, dmom the applied gas rate.
+//! G_c + rho g r_c, every cloud v_p += c_p sum_c W_cp ds r_c with the weights of the Q deposit (g, ds:
+//! ImexGasGain); the rates IPR* take dv / h as well, dmom the applied gas rate.
 
 template <class LTT>
 void DustGasDrag::CloudImplicitConsistencyOverlapT(const LTT &lt_in, Driver *pdrive, int stage) {
@@ -684,23 +688,26 @@ void DustGasDrag::CloudImplicitConsistencyOverlapT(const LTT &lt_in, Driver *pdr
   auto us = ustar;
   auto qp = qdep;
   auto dm = dmom;
-  // the gas: G_c + rho r_c; r_c to the residual field (from the old values first)
+  const Real kmax = imex_gas_amp;   // (hidden test_imex_residual_gas_cap: ImexGasGain)
+  // the gas: G_c + rho g r_c; ds r_c to the residual field (from the old values first)
   par_for(A::kDim == 3 ? "dust_imex_consistent_gas" : "dust_cloud2d_consistent_gas", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
     const Real rho = u0(m,IDN,k,j,i);
     const Real q = qp(m,0,k,j,i);
     const Real inv = 1.0/(rho + q);
+    Real ds;
+    const Real gain = ImexGasGain(rho, q, kmax, ds);
     for (int c=0; c<3; ++c) {
       const Real g = rho*us(m,c,k,j,i) - u0(m,IM1+c,k,j,i);
       const Real r = (dm(m,c,k,j,i) - g)*inv;
-      const Real dgas = g + rho*r;
+      const Real dgas = g + rho*gain*r;
       u0(m,IM1+c,k,j,i) += dgas;
       dm(m,c,k,j,i) = dgas*inv_adt;
-      res(m,c,k,j,i) = r;
+      res(m,c,k,j,i) = ds*r;
     }
   });
   HaloForward5D(cloud_res_ovl, 0, 3);   // the owners' values on the halo slots
-  // the clouds: v_p += c_p sum_c W_cp r_c with the weights of the Q deposit
+  // the clouds: v_p += c_p sum_c W_cp ds r_c with the weights of the Q deposit
   auto pr = pmy_pack->ppart->prtcl_rdata;
   auto pi = pmy_pack->ppart->prtcl_idata;
   const int npart = pmy_pack->ppart->nprtcl_thispack;

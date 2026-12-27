@@ -275,8 +275,8 @@ bool ProjectFuseProbeTest() { return SgTest().project_fuse_probe_test; }
 // work.  The destructor fences only when Complete() was not reached, i.e. while an exception
 // unwinds the call; that fence must not throw (a second exception during unwinding terminates),
 // and the exception already in flight is the one the caller sees.  The two fences carry
-// different labels (gravity_phase_uploads / gravity_phase_uploads_unwind; the regression check
-// gravity_phase_update_check counts them through a Kokkos Tools fence callback).
+// different labels (gravity_phase_uploads / gravity_phase_uploads_unwind; the unit test
+// sg_phase_update counts them through a Kokkos Tools fence callback).
 struct PhaseUploadFence {
   PhaseUploadFence() = default;
   PhaseUploadFence(const PhaseUploadFence &) = delete;
@@ -1511,8 +1511,8 @@ struct SparseMultigrid::Impl {
       }
       Require(good_diagonal, "invalid owned smoothing diagonal");
     }
-    Require(h.matrices.back().global_rows <= 512,
-            "coarsest matrix exceeds 512 rows");
+    Require(h.matrices.back().global_rows <= kMaxTerminalRows,
+            "coarsest matrix exceeds the rows of the direct solve");
     for (size_t l = 0; l+1 < levels.size(); ++l) {
       CheckLocal(h.prolongation[l],levels[l].partition,levels[l+1].partition);
       CheckLocal(h.restriction[l],levels[l+1].partition,levels[l].partition);
@@ -1575,7 +1575,7 @@ struct SparseMultigrid::Impl {
     current_columns = h.matrices[0].colidx;
     current_values_shared = true;
     SetupCoarse(h.matrices.back());
-    if (h.matrices.back().global_rows <= 128) terminal_matrix = h.matrices.back();
+    if (h.matrices.back().global_rows <= kMaxTerminalRows) terminal_matrix = h.matrices.back();
   }
 
   void UpdateFine(const LocalCsr &a, const std::vector<GlobalIndex> &partition) {
@@ -1583,7 +1583,7 @@ struct SparseMultigrid::Impl {
     Require(partition.empty() || partition == part,
             "fine ownership changed; construct a fresh hierarchy");
     CheckLocal(a,part,part);
-    if (levels.size() == 1 && a.global_rows <= 128) terminal_matrix = a;
+    if (levels.size() == 1 && a.global_rows <= kMaxTerminalRows) terminal_matrix = a;
     fine_diagonal_dirty = true;
     if (current_a.phase_configured) {
       // A caller switching back to the outer-only full update freezes the most
@@ -1716,7 +1716,7 @@ struct SparseMultigrid::Impl {
   }
 
   void UpdateTerminal(const CsrRowUpdate &a) {
-    // Fine ownership is never gathered. Reassemble only the <=128-row terminal
+    // Fine ownership is never gathered. Reassemble only the small terminal
     // CSR, then reuse the existing current-matrix gather/pivoted factorization.
     LocalCsr next;
     next.global_rows = terminal_matrix.global_rows;
@@ -2502,7 +2502,7 @@ void SparseMultigrid::ConfigureHierarchyPhaseRows(
     const std::vector<std::vector<int>> &a_rows,
     const std::vector<std::vector<int>> &p_rows) {
   impl_->Require(a_rows.size() == impl_->levels.size() && p_rows.size()+1 == a_rows.size()
-      && impl_->levels.back().partition.back() <= 128,
+      && impl_->levels.back().partition.back() <= kMaxTerminalRows,
       "invalid compact hierarchy levels or terminal size");
   ConfigureFinePhaseRows(a_rows[0]);
   for (size_t l = 1; l < a_rows.size(); ++l)

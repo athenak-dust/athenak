@@ -572,6 +572,9 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
     if (pz4c != nullptr) {
       (void) pmesh->pmb_pack->pz4c->NewTimeStep(this, nexp_stages);
     }
+    if (pmesh->pmb_pack->pdust != nullptr && !res_flag) {
+      pmesh->pmb_pack->pdust->FirstTimeStep(this);
+    }
 
     pmesh->NewTimeStep(tlim);
     RefreshSTSCycleState(pmesh);

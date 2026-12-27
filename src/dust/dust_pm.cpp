@@ -25,6 +25,10 @@
 //!      a_twid history term of the next stage (AddDragHistoryGas). This works because
 //!      dmom = a*R_g identically.
 
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+
 #include "athena.hpp"
 #include "globals.hpp"
 #include "parameter_input.hpp"
@@ -224,6 +228,9 @@ TaskStatus DustGasDrag::DepositDrag(Driver *pdrive, int stage) {
   const Real sh = ImplicitShearShift(pdrive, stage);   // t^n gas frame
   par_for("dust_scatter",DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
     int m = pi(PGID,p) - gids;
+    // particles that escaped migration, or a shear shift beyond the ghost layer
+    PMCheckHalo(p, pi(PGID,p), pr(IPX,p), pr(IPY,p), pr(IPY,p) + sh*pr(IPX,p), pr(IPZ,p),
+                mbsize.d_view(m), nx1, nx2, nx3, three_d, 1);
     int ip, jp, kp;
     Real wx[3], wy[3], wz[3];
     PMWeights(pr(IPX,p), mbsize.d_view(m).x1min, mbsize.d_view(m).x1max, nx1, is,
@@ -236,18 +243,6 @@ TaskStatus DustGasDrag::DepositDrag(Driver *pdrive, int stage) {
     } else {
       kp = ks;
       wz[0] = 0.0; wz[1] = 1.0; wz[2] = 0.0;
-    }
-    // guard against particles that escaped migration (indicates an upstream bug)
-    if (ip < (is-1) || ip > (is+nx1) || jp < (js-1) || jp > (js+nx2) ||
-        (three_d && (kp < (ks-1) || kp > (ks+nx3)))) {
-      Kokkos::printf("DustGasDrag halo violation: p=%d gid=%d x=(%.6e %.6e %.6e) "
-                     "block x1=[%.4e,%.4e] x2=[%.4e,%.4e] x3=[%.4e,%.4e] "
-                     "ip,jp,kp=(%d %d %d)\n", p, pi(PGID,p),
-                     pr(IPX,p), pr(IPY,p), pr(IPZ,p),
-                     mbsize.d_view(m).x1min, mbsize.d_view(m).x1max,
-                     mbsize.d_view(m).x2min, mbsize.d_view(m).x2max,
-                     mbsize.d_view(m).x3min, mbsize.d_view(m).x3max, ip, jp, kp);
-      Kokkos::abort("DustGasDrag: particle outside deposit halo");
     }
 
     Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
@@ -490,8 +485,12 @@ TaskStatus DustGasDrag::GatherKickPMBR(Driver *pdrive, int stage) {
   }
 
   const Real sh = ImplicitShearShift(pdrive, stage);   // gas in its t^n frame
+  const int reach = br ? 1 : indcs.ng - ((deposit == DustDeposit::ngp) ? 0 : 1);
   par_for("dust_gather",DevExeSpace(),0,(npart-1), KOKKOS_LAMBDA(const int p) {
     int m = pi(PGID,p) - gids;
+    // particles that escaped migration, or a shear shift beyond the ghost layer
+    PMCheckHalo(p, pi(PGID,p), pr(IPX,p), pr(IPY,p), pr(IPY,p) + sh*pr(IPX,p), pr(IPZ,p),
+                mbsize.d_view(m), nx1, nx2, nx3, three_d, reach);
     int ip, jp, kp;
     Real wx[3], wy[3], wz[3];
     PMWeights(pr(IPX,p), mbsize.d_view(m).x1min, mbsize.d_view(m).x1max, nx1, is,
@@ -602,6 +601,12 @@ TaskStatus DustGasDrag::ApplyPMBR(Driver *pdrive, int stage) {
   auto &u0 = pmy_pack->phydro->u0;
   auto &dmom_ = dmom;
   Real inv_adt = 1.0/((pdrive->a_impl)*(pmy_pack->pmesh->dt));
+  const bool diag = PointDcDiagActive();
+  double mom0[4];
+  if (diag) {
+    PointDcResidual(dmom, true, stage, 0);
+    PointMomentum(true, mom0);
+  }
   if (cloud_dim == 3 && imex_consistent_gas) {   // consistent gas / dust split of the residual
     CloudImplicitConsistency3D(pdrive, stage);
     return TaskStatus::complete;
@@ -613,12 +618,14 @@ TaskStatus DustGasDrag::ApplyPMBR(Driver *pdrive, int stage) {
     return TaskStatus::complete;
   }
   if (cloud_dim != 3 && !UsesRefinableClouds() && imex_consistent_gas) {
-    // Point particles (canonical TSC): as for the clouds, the gas takes the lumped
-    // solve's change G_c = rho (u*_c - u_c) plus its mass share rho/(rho + Q_c) of the residual
-    // D_c - G_c; the dust share r_c Q_c V of a cell goes to the particles whose TSC center cell it
-    // is, in proportion to m_p c_p (the center cell is an active cell of the particle's own block:
-    // no ghost values are needed).  A cell that is no particle's center gives the whole residual
-    // to the gas (as before).  Total momentum is exact.
+    // Point particles: as for the clouds, the gas takes the lumped solve's change
+    // G_c = rho (u*_c - u_c) plus g times its mass share rho/(rho + Q_c) of the residual D_c - G_c
+    // (g, ds: ImexGasGain); the dust's part ds r_c Q_c V of a cell, r_c = (D_c - G_c)/(rho + Q_c),
+    // goes to the particles whose center cell it is, in proportion to m_p c_p.  The center cell is
+    // the leaf cell that holds the position of the deposit: an active cell of the particle's own
+    // block, or in a 3-D shearing box, where the deposit is made at y + sh x, a cell beyond an x2
+    // face of the block, which is reached through the strips of dust_center.cpp.  A cell that is no
+    // particle's center gives the whole residual to the gas.  Total momentum is exact.
     particles::Particles *ppar = pmy_pack->ppart;
     auto &pr = ppar->prtcl_rdata;
     auto &pi = ppar->prtcl_idata;
@@ -627,7 +634,6 @@ TaskStatus DustGasDrag::ApplyPMBR(Driver *pdrive, int stage) {
     const auto gids = pmy_pack->gids;
     const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
     const bool three_d = pmy_pack->pmesh->three_d;
-    const int scheme = static_cast<int>(deposit);
     const Real a_dt = DragStep(pdrive);
     if (imex_resid.extent(0) != ustar.extent(0) || imex_resid.extent(1) != 4 ||
         imex_resid.extent(2) != ustar.extent(2) || imex_resid.extent(3) != ustar.extent(3) ||
@@ -637,54 +643,94 @@ TaskStatus DustGasDrag::ApplyPMBR(Driver *pdrive, int stage) {
     }
     Kokkos::deep_copy(DevExeSpace(), imex_resid, 0.0);
     auto res = imex_resid;   // 0-2: the dust correction per unit coupled mass, 3: center-cell m c/V
-    auto center = KOKKOS_LAMBDA(const int p, int &m, int &ip, int &jp, int &kp) {
+    const Real sh = ImplicitShearShift(pdrive, stage);
+    const bool strips = (sh != 0.0);
+    if (strips) {
+      if (!center_strips.built) BuildCenterStrips();
+      Kokkos::deep_copy(DevExeSpace(), Kokkos::subview(center_strips.val,
+                        std::make_pair(0, center_strips.nent)), 0.0);
+    }
+    auto soff = center_strips.off;
+    auto sdlev = center_strips.dlev;
+    auto sval = center_strips.val;
+    // The center cell of a particle: -1 and the active cell (m, kp, jp, ip) of its own block, or
+    // the entry of the strips when the position of the deposit is beyond an x2 face.  The
+    // migration has put every particle into the half-open box of its block, so only the shift
+    // can lead out of it.
+    auto center = KOKKOS_LAMBDA(const int p, int &m, int &ip, int &jp, int &kp) -> int {
       m = pi(PGID,p) - gids;
-      Real w[3];
-      PMWeights(pr(IPX,p), mbsize.d_view(m).x1min, mbsize.d_view(m).x1max, nx1, is, scheme, ip, w);
-      PMWeights(pr(IPY,p), mbsize.d_view(m).x2min, mbsize.d_view(m).x2max, nx2, js, scheme, jp, w);
-      if (three_d) {
-        PMWeights(pr(IPZ,p), mbsize.d_view(m).x3min, mbsize.d_view(m).x3max, nx3, ks, scheme, kp, w);
-      } else {
-        kp = ks;
-      }
+      const auto &box = mbsize.d_view(m);
+      const Real ys = pr(IPY,p) + sh*pr(IPX,p);
+      const int i = CenterStrips::OwnCell(pr(IPX,p), box.x1min, box.x1max, nx1);
+      const int k = three_d ? CenterStrips::OwnCell(pr(IPZ,p), box.x3min, box.x3max, nx3) : 0;
+      ip = is + i;
+      jp = js + CenterStrips::OwnCell(ys, box.x2min, box.x2max, nx2);
+      kp = ks + k;
+      const int f = strips ? CenterStrips::Face(ys, box) : -1;
+      if (f < 0) return -1;
+      return CenterStrips::Entry(soff, sdlev, m, f, i, k, pr(IPX,p), ys, pr(IPZ,p), box, nx1, nx2,
+                                 nx3);
     };
     par_for("dust_imex_point_center_mass", DevExeSpace(), 0, npart-1, KOKKOS_LAMBDA(const int p) {
       if (pr(IPM,p) <= 0.0) return;
       int m, ip, jp, kp;
-      center(p, m, ip, jp, kp);
+      const int e = center(p, m, ip, jp, kp);
+      if (e >= 0) {
+        Kokkos::atomic_add(&sval(e), pr(IPM,p)*(a_dt/(pr(IPTS,p) + a_dt)));
+        return;
+      }
       Real vol = mbsize.d_view(m).dx1*mbsize.d_view(m).dx2;
       if (three_d) vol *= mbsize.d_view(m).dx3;
       Kokkos::atomic_add(&res(m,3,kp,jp,ip), pr(IPM,p)*(a_dt/(pr(IPTS,p) + a_dt))/vol);
     });
+    if (strips) CenterForward(imex_resid);
+    if (diag) CenterMassDiag(imex_resid, a_dt, stage);
+    const Real kmax = imex_gas_amp;   // (hidden test_imex_residual_gas_cap: ImexGasGain)
     auto us = ustar;
     auto qp = qdep;
     par_for("dust_imex_point_consistent_gas",DevExeSpace(),0,nmb1,ks,ke,js,je,is,ie,
     KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
       const Real rho = u0(m,IDN,k,j,i), qt = res(m,3,k,j,i);
       const Real q = qp(m,0,k,j,i);
+      Real ds;
+      const Real gain = ImexGasGain(rho, q, kmax, ds);
       for (int c=0; c<3; ++c) {
         Real dgas = dmom_(m,c,k,j,i);
         if (qt > 0.0) {
           const Real g = rho*us(m,c,k,j,i) - u0(m,IM1+c,k,j,i);
           const Real r = (dmom_(m,c,k,j,i) - g)/(rho + q);
-          dgas = g + rho*r;
-          res(m,c,k,j,i) = r*q/qt;
+          dgas = g + rho*gain*r;
+          res(m,c,k,j,i) = ds*r*q/qt;
         }
         u0(m,IM1+c,k,j,i) += dgas;
         dmom_(m,c,k,j,i) = dgas*inv_adt;
       }
     });
+    if (strips) CenterBack(imex_resid);
     par_for("dust_imex_point_consistent_dust", DevExeSpace(), 0, npart-1, KOKKOS_LAMBDA(const int p) {
       if (pr(IPM,p) <= 0.0) return;
       int m, ip, jp, kp;
-      center(p, m, ip, jp, kp);
+      const int e = center(p, m, ip, jp, kp);
       const Real cj = a_dt/(pr(IPTS,p) + a_dt);
       for (int c=0; c<3; ++c) {
-        const Real dv = cj*res(m,c,kp,jp,ip);
+        const Real dv = cj*((e >= 0) ? sval(3*static_cast<std::size_t>(e) + c) : res(m,c,kp,jp,ip));
         pr(IPVX+2*c,p) += dv;
         pr(IPRX+c,p) += dv/a_dt;
       }
     });
+    if (diag) {
+      // the change of the total momentum by the split, relative to sum m |v| (0 with everything at
+      // rest).  Impulse deposits dropped beyond an x3 face are in neither momentum
+      double mom1[4], err = 0.0;
+      PointMomentum(false, mom1);
+      for (int c=0; c<3; ++c) err = std::max(err, std::abs(mom1[c] - mom0[c]));
+      if (global_variable::my_rank == 0) {
+        std::cout << "# DUST_DC_DIAG cycle=" << pmy_pack->pmesh->ncycle << " stage=" << stage
+                  << " split momentum=" << ((mom0[3] > 0.0) ? err/mom0[3] : 0.0)
+                  << (pbval_dm->dropped_sum.empty() ? "" : " (without the impulse dropped at x3)")
+                  << std::endl;
+      }
+    }
     return TaskStatus::complete;
   }
 

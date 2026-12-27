@@ -1,23 +1,24 @@
 //========================================================================================
-// AthenaXXX astrophysical plasma code
-// Copyright(C) 2020 James M. Stone <jmstone@ias.edu> and the Athena code team
-// Licensed under the 3-clause BSD License (the "LICENSE")
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
 //! \file particle_counts.cpp
-//! \brief Check of the 64-bit particle total and rank offset (src/particles/particle_counts.hpp)
-//! with per-rank int counts whose sum passes 2^31 and 2^32: ranks holding INT_MAX particles
-//! each, the 64-bit results against exact 128-bit sums, and random counts on up to 1024 ranks
-//! (Mesh::nprtcl_total, the first tag of a rank, the VTK file offsets).  Prints PASS or the
-//! failures.  Build: the CMake target particle_count_check (EXCLUDE_FROM_ALL), or any C++17
-//! compiler:  g++ -std=c++17 -I src tst/test_suite/particles/particle_counts.cpp
-
+//! \brief Unit test (<problem>/pgen_name = particle_counts): the 64-bit particle total and
+//! rank offset (particles/particle_counts.hpp) with per-rank int counts whose sum passes 2^31 and
+//! 2^32: ranks holding INT_MAX particles each, against exact 128-bit sums, and random counts on
+//! up to 1024 ranks (Mesh::nprtcl_total, the first tag of a rank, the VTK file offsets).
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "particles/particle_counts.hpp"
 
 namespace {
@@ -44,9 +45,8 @@ void CheckAgainstExact(const std::vector<int> &c, const std::string &name) {
   Expect(tot == exact, name + ": total " + std::to_string(tot) + ", exact " + Str(exact));
   Expect(particles::RankOffset(c.data(), nr) == tot, name + ": offset past the last rank = total");
 }
-}  // namespace
 
-int main() {
+void Run() {
   const int imax = std::numeric_limits<int>::max();
   const std::int64_t two31 = std::int64_t(1) << 31, two32 = std::int64_t(1) << 32;
   long long ncases = 0;
@@ -96,7 +96,17 @@ int main() {
     ++ncases;
   }
 
-  std::cout << "particle_counts: " << ncases << " count sets, " << nfail << " failures" << std::endl;
-  std::cout << (nfail == 0 ? "PASS" : "FAIL") << std::endl;
-  return nfail == 0 ? 0 : 1;
+  if (global_variable::my_rank == 0) {
+    std::cout << "particle_counts: " << ncases << " count sets, " << nfail << " failures"
+              << std::endl;
+  }
+  if (nfail > 0) throw std::runtime_error(std::to_string(nfail)+" failures");
+}
+}  // namespace
+
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::ParticleCountsUnit()
+
+void ProblemGenerator::ParticleCountsUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("particle_counts", [] { Run(); });
 }

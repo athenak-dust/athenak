@@ -77,8 +77,9 @@ HierarchyBuildTimes &BuildTimes();
 
 // Rediscretized FV A, tensor-linear P, and explicit integrated-residual child-sum
 // R. This is R=P0^T, not P^T. Coarsening halves even patch counts, then merges
-// complete geometric sibling patch families. Setup stops at <=128 global cells.
-// A non-reducible larger grid produces a clear error, never a global fallback.
+// complete geometric sibling patch families. Setup stops at <=128 global cells,
+// or at <= kMaxTerminalRows where no patches can merge any more. A larger
+// non-reducible grid produces a clear error, never a global fallback.
 // Isolated z currently preserves the reference fixed-zero exterior correction;
 // its raw-cycle convergence is not asserted by this construction. With internal
 // neumann_z=true instead, exterior-center potentials are phi_adjacent+h*q,

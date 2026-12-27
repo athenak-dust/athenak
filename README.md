@@ -85,6 +85,7 @@ rtol = 1e-10
 
 - The dust mass is deposited with the same clouds/TSC as the drag; the acceleration is gathered at the particles and applied as a kick-drift-kick around the step. The closing field of a step is reused at the next opening solve when mesh, phase and dust mass are unchanged, and the first guess of a solve is extrapolated from the last two potentials.
 - Works with refined meshes (static and adaptive), the shearing box (shear-periodic x1) and several MPI ranks. The settings above are the ones used for the stratified SI runs; the self-gravity can be switched on at a restart ([`si3d_strat_amr1280_selfgrav_restart.athinput`](inputs/dust_amr/si3d_strat_amr1280_selfgrav_restart.athinput)).
+- Root grid: any number of MeshBlocks in each direction works; the number of cells of a MeshBlock in each direction must be a power of two (at least 8 with `vertical_bc = isolated`). For best performance, root cell numbers that are powers of two or `3 x 2^k` are strongly recommended; `5 x 2^k` works but is somewhat slower. Keep the largest common power-of-two factor of the three numbers large (at least 32 or 64): a small one adds many cells to the vacuum zones above and below the box.
 - Gas as a source (`source = gas | both`) needs no extra key; an ideal gas as a source runs only in the tested set-up (one level, periodic in every direction, rk1/rk2/rk3).
 - Validation inputs: [`dust_freefall_u128`](inputs/dust_amr/dust_freefall_u128.athinput), [`dust_freefall_amr`](inputs/dust_amr/dust_freefall_amr.athinput) (homologous collapse of a cold sphere; Lagrangian radii and energy in `freefall_history.jsonl`) and [`dust_jeans_u128`](inputs/dust_amr/dust_jeans_u128.athinput) (linear growth of a dusty Jeans mode).
 - Outputs `gravity_phi`, `gravity_g1..3` (or `gravity`) write the potential and acceleration.
@@ -118,7 +119,7 @@ refinable_mode = default        # default | careful_merge | split_only
 
 **Quiet linear tests** (LinA and similar) need `careful_merge` or `split_only`. The production `default` (G and R without the quiet gates) destroys a linear mode: on LinA the growth-rate error is +14% to +147% and the eigenfunction is about 100% off-mode. `default` is for nonlinear runs (BA, stratified SI). On LinA `careful_merge` matches `split_only` within 0.01-0.17 percentage points of the growth rate with about 30% fewer particles.
 
-`amr_pic = instant_switch` uses point particles with TSC on the block that owns them (no clouds): a particle's kernel switches to the cell size of a level as soon as it enters a block of that level. It needs no further keys. Any preset key given explicitly (see section 4) overrides the preset's value; the resolved set is printed at start-up (`# DUST_PIC ...`). The old `experimental_*` switches are no longer needed and are ignored with a note.
+`amr_pic = instant_switch` uses point particles with TSC on the block that owns them (no clouds): a particle's kernel switches to the cell size of a level as soon as it enters a block of that level. It needs no further keys. Any preset key given explicitly (see section 4) overrides the preset's value; the resolved set is printed at start-up (`# DUST_PIC ...`).
 
 ### Refinement criteria
 

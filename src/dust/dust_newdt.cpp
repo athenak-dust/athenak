@@ -149,6 +149,20 @@ TaskStatus DustGasDrag::NewTimeStep(Driver *pdrive, int stage) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::FirstTimeStep
+//! \brief A new run (not a restart) in a 3-D shearing box: the problem generators set the
+//! particle time step from drift speeds without the background shear.  The limit of the later
+//! steps (NewTimeStep) is applied to the first one too; a smaller step of the problem generator
+//! stays.
+
+void DustGasDrag::FirstTimeStep(Driver *pdrive) {
+  if (!is_shearing_box || !pmy_pack->pmesh->three_d) return;
+  const Real dt_pgen = pmy_pack->ppart->dtnew;
+  (void) NewTimeStep(pdrive, pdrive->nexp_stages);
+  pmy_pack->ppart->dtnew = std::min(pmy_pack->ppart->dtnew, dt_pgen);
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn DustGasDrag::GammaSwitch
 //! \brief Once per cycle (before the time integrator), switches the imex2+ singly-
 //! diagonal coefficient between gamma = 1+1/sqrt(2) (monotone, most accurate for

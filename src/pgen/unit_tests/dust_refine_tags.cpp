@@ -1,21 +1,23 @@
 //========================================================================================
-// AthenaXXX astrophysical plasma code
-// Copyright(C) 2020 James M. Stone <jmstone@ias.edu> and the Athena code team
-// Licensed under the 3-clause BSD License (the "LICENSE")
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-//! \file refine_tags.cpp
-//! \brief Check of the child-tag guard of <problem>/refine_from (src/pgen/dust_amr/
-//! refine_tags.hpp): the boundaries for refine_split 8, 2, 1 with 64-bit and int32 tags, the
-//! wrap-around example (split 8: tags 1 and 2^61 + 1 both give 8 .. 15 in 64 bits), and the
-//! guard against exact 128-bit arithmetic for many tags.  Prints PASS or the failures.
-//! Build: the CMake target dust_refine_tag_check (EXCLUDE_FROM_ALL), or any C++17 compiler:
-//!   g++ -std=c++17 -I src tst/test_suite/dust/refine_tags.cpp
-
+//! \file dust_refine_tags.cpp
+//! \brief Unit test (<problem>/pgen_name = dust_refine_tags): the child-tag guard of
+//! <problem>/refine_from (pgen/dust_amr/refine_tags.hpp): the boundaries for refine_split 8, 2,
+//! 1 with 64-bit and int32 tags, the wrap-around example (split 8: tags 1 and 2^61 + 1 both give
+//! 8 .. 15 in 64 bits), and the guard against exact 128-bit arithmetic for many tags.
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
+#include <string>
 
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "pgen/dust_amr/refine_tags.hpp"
 
 namespace {
@@ -26,9 +28,8 @@ void Expect(const bool ok, const char *what, const std::uint64_t tag, const int 
     std::cout << "FAIL: " << what << " (tag " << tag << ", split " << n << ")" << std::endl;
   }
 }
-}  // namespace
 
-int main() {
+void Run() {
   using dust_setup::RefineChildTagsFit;
   using dust_setup::RefineTagMax;
   const std::uint64_t one = 1;
@@ -76,8 +77,17 @@ int main() {
       }
     }
   }
-  std::cout << "refine_tags: " << nchecked << " random cases + boundaries, " << nfail << " failures"
-            << std::endl;
-  std::cout << (nfail == 0 ? "PASS" : "FAIL") << std::endl;
-  return nfail == 0 ? 0 : 1;
+  if (global_variable::my_rank == 0) {
+    std::cout << "refine_tags: " << nchecked << " random cases + boundaries, " << nfail
+              << " failures" << std::endl;
+  }
+  if (nfail > 0) throw std::runtime_error(std::to_string(nfail)+" failures");
+}
+}  // namespace
+
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::DustRefineTagsUnit()
+
+void ProblemGenerator::DustRefineTagsUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("dust_refine_tags", [] { Run(); });
 }

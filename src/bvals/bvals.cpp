@@ -22,6 +22,7 @@
 #include "mesh/mesh.hpp"
 #include "particles/particles.hpp"
 #include "bvals.hpp"
+#include "mpi_buffer.hpp"
 
 //----------------------------------------------------------------------------------------
 // MeshBoundaryValues constructor:
@@ -36,6 +37,7 @@ MeshBoundaryValues::MeshBoundaryValues(MeshBlockPack *pp, ParameterInput *pin, b
   rank_packed_mesh_seq_(-1),
   rank_sendbuf_vars_("rank_sendbuf_vars",1),
   rank_recvbuf_vars_("rank_recvbuf_vars",1),
+  reuse_mpi_buffers_(ReuseMPIBuffers(pin, pp->pmesh)),
   rank_sendhdr_vars_("rank_sendhdr_vars",1),
   rank_recvhdr_vars_("rank_recvhdr_vars",1),
   send_agg_offset_("send_agg_offset",1),
@@ -224,8 +226,13 @@ void MeshBoundaryValues::BuildRankPackedVarMetadata(const int nvars) {
     recv_var_msgs_.push_back(msg);
   }
 
-  Kokkos::realloc(rank_sendbuf_vars_, std::max(1, send_total));
-  Kokkos::realloc(rank_recvbuf_vars_, std::max(1, recv_total));
+  if (reuse_mpi_buffers_) {
+    GrowMPIBuffer(rank_sendbuf_vars_, std::max(1, send_total), true);
+    GrowMPIBuffer(rank_recvbuf_vars_, std::max(1, recv_total), true);
+  } else {
+    Kokkos::realloc(rank_sendbuf_vars_, std::max(1, send_total));
+    Kokkos::realloc(rank_recvbuf_vars_, std::max(1, recv_total));
+  }
   Kokkos::realloc(rank_sendhdr_vars_, std::max(1, send_hdr_total));
   Kokkos::realloc(rank_recvhdr_vars_, std::max(1, recv_hdr_total));
 

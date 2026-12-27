@@ -21,6 +21,7 @@
 #include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
+#include "bvals/mpi_buffer.hpp"
 #include "driver/driver.hpp"
 #include "eos/eos.hpp"
 #include "hydro/hydro.hpp"
@@ -205,6 +206,8 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // every new block the cost 1 as AthenaK does; one rank never uses it
   lb_cloud_weight = pin->GetOrAddReal("dust", "load_balance_cloud_weight", 4.0);
   lb_log_interval = TestKeyInt(pin, "dust", "test_load_balance_log", 0);
+  halo_.reuse = ReuseMPIBuffers(pin, pmy_pack->pmesh);
+  center_strips.reuse = halo_.reuse;
   // the partition with the smallest largest rank cost (Mesh::LoadBalance); the mesh has read
   // the same key before its first partition (Mesh::SetLoadBalanceStrategy)
   pmy_pack->pmesh->lb_minmax = TestKeyBool(pin, "dust", "test_load_balance_minmax", true);
@@ -334,8 +337,8 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // PC2 feedback stiffness monitor, optional dt limit and predictor damping: the damping (as
   // Athena-C) on by default, the dt limit left to the user (off)
   stiff_thresh = pin->GetOrAddReal("dust", "stiff_thresh", -1.0);
-  // the IMEX gas gets the lumped solve's change plus its mass share of the residual (3-D
-  // clouds; false = the gas takes the clouds' whole impulse)
+  // the residual of the IMEX drag solve is split between gas and dust (ImexGasGain, dust.hpp);
+  // false = the gas takes the particles' whole impulse
   imex_consistent_gas = TestKeyBool(pin, "dust", "test_imex_consistent_gas", true);
   // hidden key, on by default: the clouds' share of the lumped IMEX solve's residual goes to the
   // clouds whose center lies in the cell, up to the kick of one nominal cloud, and the u* gather
@@ -358,22 +361,12 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   }
   pc2_feedback_damping = TestKeyBool(pin, "dust", "test_pc2_feedback_damping", true);
   {
-    // default: dc1 for point particles on a uniform mesh with coupling = imex
-    // (every geometry the point path supports: periodic, and in 3-D shear-periodic x1 and/or
-    // physical x3 faces), local otherwise (PC2, refinable clouds, instant_switch on
-    // a refined mesh).  The value is written to the restart file (the default too, as every
-    // GetOrAdd key): a run started with drag_solver = local, or before this default, keeps local
-    // when it continues from its rst unless drag_solver is given again
-    // (also dc1 for 3-D refinable clouds with coupling = imex;
-    // it falls back to local only with the lagged x slope of the shear pull on a refined mesh, see
-    // the cloud set-up below; dust_imex3d_dc.cpp)
-    // (also dc1 for 2-D refinable clouds with coupling = imex, the same operator,
-    // dust_imex3d_dc.cpp)
-    const bool point_uniform = smr_transfer_mode == DustSMRTransfer::none &&
-                               !pmy_pack->pmesh->multilevel;
-    const std::string def_solver =
-        ((point_uniform || UsesRefinableClouds()) && coupling == DustCoupling::imex) ? "dc1" :
-                                                                                     "local";
+    // default: dc1 with coupling = imex, for point particles (uniform mesh, or instant_switch on a
+    // refined mesh) and refinable clouds in 2-D and 3-D, in every geometry these support; local
+    // with PC2.  The value is written to the restart file (the default too, as every GetOrAdd
+    // key): a run started with drag_solver = local, or before this default, keeps local when it
+    // continues from its rst unless drag_solver is given again
+    const std::string def_solver = (coupling == DustCoupling::imex) ? "dc1" : "local";
     solver_given_ = pin->DoesParameterExist("dust", "drag_solver");
     // where a given value comes from (the NOTEs below): a restart file stores every key, a
     // default with the comment "# Default value added at run time", which a change on the command
@@ -433,11 +426,16 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // (refinable clouds, 2-D and 3-D: local, dc1 or dc2, checked in their set-up below)
   const bool cloud_dc_req = UsesRefinableClouds() &&
       (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2);
-  if (pmy_pack->pmesh->multilevel && drag_solver != DustDragSolver::local && !cloud_dc_req) {
+  // (point particles, instant_switch: local, dc1 or dc2; pcg needs a gather that is the transpose
+  // of the deposit, which the prolongated ghost values are not)
+  const bool point_dc_req = smr_transfer_mode == DustSMRTransfer::instant_switch &&
+      (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2);
+  if (pmy_pack->pmesh->multilevel && drag_solver != DustDragSolver::local && !cloud_dc_req &&
+      !point_dc_req) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-              << std::endl << "dust on a refined mesh supports only drag_solver = local "
-              << "(the coupled solvers have no composite transfer; drag_solver: " << solver_src_
-              << "): give dust/drag_solver=local" << std::endl;
+              << std::endl << "dust on a refined mesh supports drag_solver = local, dc1 or dc2 "
+              << "(pcg needs a gather that is the transpose of the deposit; drag_solver: "
+              << solver_src_ << ")" << std::endl;
     std::exit(EXIT_FAILURE);
   }
   drag_rtol = TestKeyReal(pin, "dust", "test_drag_rtol", 1.0e-11);
@@ -1138,11 +1136,14 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   // point particles in a 3-D shearing box: dc1 / dc2 only (coupling = imex), whose operator is the
   // kick's own gather and impulse deposit (the stage's u* exchange and deposit remap); PCG needs
   // D = G^T, which the shear-collected ghost gather and the remapped ghost
-  // deposit do not give
-  point_dc_general = pmy_pack->pmesh->three_d && smr_transfer_mode == DustSMRTransfer::none &&
-                     !pmy_pack->pmesh->multilevel && coupling == DustCoupling::imex &&
+  // deposit do not give.  The same on a refined mesh (instant_switch, 2-D and 3-D): the ghost
+  // gather reads restricted and prolongated values, the ghost deposit goes to the leaves by overlap
+  point_dc_general = coupling == DustCoupling::imex &&
                      (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2) &&
-                     (shear_x1 || x3_phys);
+                     ((smr_transfer_mode == DustSMRTransfer::none && pmy_pack->pmesh->three_d &&
+                       !pmy_pack->pmesh->multilevel && (shear_x1 || x3_phys)) ||
+                      (smr_transfer_mode == DustSMRTransfer::instant_switch &&
+                       pmy_pack->pmesh->multilevel));
   // hidden <dust>/test_qrho_diag = N (default 0, off): the QRHO_DIAG line every N cycles
   qrho_diag_ = pin->DoesParameterExist("dust", "test_qrho_diag") ?
                pin->GetInteger("dust", "test_qrho_diag") : 0;
@@ -1171,6 +1172,7 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
                 << " defect-correction sweep(s) per working stage" << std::endl;
     }
   }
+  SetResidualGasCap(pin);
   if (drag_solver != DustDragSolver::local && shear_x1 && !point_dc_general && cloud_dim != 3) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
               << std::endl << "Coupled drag solvers require ordinary periodic boundaries; "
@@ -1250,8 +1252,9 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
   if (point_solve) {
     // These objects own distinct communicators/requests and are reinitialized for every
     // matrix-free matvec; they must not alias the one-shot stage exchanges above.  The copy
-    // exchange: this plain one on a periodic mesh, the blocking u* exchange (pbval_dc below) in a
-    // 3-D shearing box or with physical x3 faces (PointCopyExchange); one of the two only
+    // exchange: this plain one on a periodic uniform mesh, the blocking u* exchange (pbval_dc
+    // below) in a 3-D shearing box, with physical x3 faces or on a refined mesh
+    // (PointCopyExchange); one of the two only
     if (!point_dc_general) {
       pbval_solver_copy = new MeshBoundaryValuesCC(pmy_pack, pin, false);
       pbval_solver_copy->InitializeBuffers(3);
@@ -1271,9 +1274,10 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
       psbox_us->AllocateBuffers();
     }
   }
-  // the clouds' dc1 (and the point solve in a shearing box / with physical x3 faces): the
-  // blocking u* exchange of the correction has its own objects (own communicators, requests and
-  // buffers; made in the same order on every rank) and coarse buffer, set up as those of u*
+  // the clouds' dc1 (and the point solve in a shearing box, with physical x3 faces or on a refined
+  // mesh): the blocking u* exchange of the correction has its own objects (own communicators,
+  // requests and buffers; made in the same order on every rank) and coarse buffer, set up as those
+  // of u*
   const bool dc_exchange = cloud_dc1 || (point_solve && point_dc_general);
   if (dc_exchange) {
     pbval_dc = new MeshBoundaryValuesCC(pmy_pack, pin, false);
@@ -1298,8 +1302,9 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
         !(smr_transfer_mode == DustSMRTransfer::instant_switch ||
           smr_transfer_mode == DustSMRTransfer::none)) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-                << "3-D dust with refinement or a shearing box: drag_solver = local and "
-                << "point particles (amr_pic = instant_switch on a refined mesh)" << std::endl;
+                << "3-D dust with refinement, a shearing box or physical x3 faces: drag_solver = "
+                << "local, dc1 or dc2 and point particles (amr_pic = instant_switch on a refined "
+                << "mesh)" << std::endl;
       std::exit(EXIT_FAILURE);
     }
     const auto &id = pmy_pack->pmesh->mb_indcs;
@@ -1360,6 +1365,65 @@ DustGasDrag::DustGasDrag(MeshBlockPack *ppack, ParameterInput *pin) :
          << dc_cfield.span()*sizeof(Real)*mib << " MiB)";
     }
     std::cout << os.str() << std::endl;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn DustGasDrag::SetResidualGasCap
+//! \brief The cap K on the gas response to the IMEX residual (imex_gas_amp; hidden key
+//! test_imex_residual_gas_cap, dust.hpp).  Default with drag_solver = dc1 / dc2: 5; with local: off
+//! (the mass share).  The default is stored in the restart file.  A restart file of a dc1 / dc2 run
+//! without the key comes from a code with K = 1, and the run continues with 1 (also if the file
+//! does not name its solver or coupling).  A start from the data of another run (clouds_from,
+//! refine_from) is a new run.
+
+void DustGasDrag::SetResidualGasCap(ParameterInput *pin) {
+  const std::string key = "test_imex_residual_gas_cap";
+  const bool split = coupling == DustCoupling::imex && back_reaction && imex_consistent_gas;
+  const bool dc = split && (UsesRefinableClouds() ? cloud_dc1 :
+      (drag_solver == DustDragSolver::dc1 || drag_solver == DustDragSolver::dc2));
+  // -1: absent, 0: a default stored by the restart file, > 0: given (now or at the first start)
+  const int rank = GivenRank(pin, "dust", key);
+  Real cap = 1.0;
+  std::string src = "given";
+  if (rank >= 0) {
+    cap = pin->GetReal("dust", key);
+    if (!(cap >= 1.0) || !std::isfinite(cap)) {
+      InputFatal("<dust>/" + key + " must be a finite number >= 1");
+    }
+    if (rank == 0) src = "the default of the run that wrote the restart file";
+    // (the command line leaves the comment of a stored default: mark the value as given, so that
+    // the next restart file keeps it as such)
+    if (rank == 3) pin->SetString("dust", key, pin->GetString("dust", key));
+  } else if (dc) {
+    const auto &h = RestartHeaderKeys();
+    auto old = [&h](const char *k, const char *def) {
+      auto it = h.find({"dust", k});
+      return (it == h.end()) ? std::string(def) : it->second;
+    };
+    const std::string solver = old("drag_solver", "dc1");
+    const bool older = !h.empty() && old("coupling", "imex") == "imex" &&
+                       (solver == "dc1" || solver == "dc2") &&
+                       AthenaBool(old("back_reaction", "true")) &&
+                       AthenaBool(old("test_imex_consistent_gas", "true"));
+    cap = pin->GetOrAddReal("dust", key, older ? 1.0 : 5.0);
+    src = older ? "taken as the rule of the run that wrote the restart file, which stores no " + key +
+                  "; new runs take 5" : "the default with drag_solver = dc1 / dc2";
+  }
+  // a stored default belongs to dc1 / dc2; a given value holds with local too
+  imex_gas_amp = (dc || (split && rank > 0)) ? cap : -1.0;
+  if (global_variable::my_rank != 0) return;
+  if (imex_gas_amp > 0.0) {
+    std::cout << "# NOTE (dust): " << key << " = " << imex_gas_amp << " (" << src << "): the gas takes "
+              << "min(1 + Q/rho, " << imex_gas_amp << ") times its mass share of the IMEX residual"
+              << (UsesRefinableClouds() ? "" : " (all of it in a cell that is no particle's center)")
+              << std::endl;
+  } else if (rank > 0) {
+    std::cout << "# NOTE (dust): " << key << " is not used: it needs coupling = imex, "
+              << "back_reaction = true and test_imex_consistent_gas = true" << std::endl;
+  } else if (split && rank == 0) {
+    std::cout << "# NOTE (dust): " << key << " = " << cap << " (" << src << ") is not used: the "
+              << "default with other solvers than dc1 / dc2 is the mass share" << std::endl;
   }
 }
 
@@ -1535,7 +1599,8 @@ DustGasDrag::~DustGasDrag() {
                   " coarsen_in=" + std::to_string(cloud_coarsen_in) +
                   " coarsen_reject=" + std::to_string(cloud_coarsen_reject) +
                   " far_releases=" + std::to_string(cloud_far_release) : std::string())
-              // several ranks: the counters are rank 0's, the particles all ranks'
+              // several ranks: the counters are rank 0's (after a restart on another rank layout
+              // with the sums of all ranks up to then), the particles all ranks'
               << " particles=" << ((global_variable::nranks > 1) ? pmy_pack->pmesh->nprtcl_total
                                                                   : pmy_pack->ppart->nprtcl_thispack)
               << ((global_variable::nranks > 1) ? " counters=rank0" : "") << std::endl;
@@ -1609,6 +1674,9 @@ DustGasDrag::~DustGasDrag() {
   delete pbval_qp;
   delete pbval_dm;
   delete pbval_us;
+#if MPI_PARALLEL_ENABLED
+  if (center_strips.comm != MPI_COMM_NULL) MPI_Comm_free(&center_strips.comm);
+#endif
   if (pbval_solver_copy != nullptr) delete pbval_solver_copy;
   if (pbval_solver_add != nullptr) delete pbval_solver_add;
   if (psbox_us != nullptr) {delete psbox_us;}

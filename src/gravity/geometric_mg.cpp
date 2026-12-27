@@ -167,21 +167,17 @@ GlobalIndex Count(const std::vector<GravityPatch> &patches) {
   return n;
 }
 
-std::vector<GravityPatch> Coarsen(const std::vector<GravityPatch> &fine,
-                                 const CompositeDomain &domain) {
-  auto coarse = fine;
-  bool cell_step = false;
-  for (auto &p : coarse) for (int d = 0; d < domain.ndim; ++d) if (p.cells[d] > 1) {
-    if (p.cells[d]%2 != 0)
-      throw std::runtime_error("Gravity geometric coarsening requires even active patch "
-                               "cell counts until one; odd large grid cannot coarsen");
-    p.cells[d] /= 2; cell_step = true;
-  }
-  if (cell_step) return coarse;
-
-  // At one cell per patch, merge only complete equal-size aligned siblings.
-  // Integer coordinates use the smallest existing patch extent in each axis;
-  // dyadic AMR boxes therefore have exact integer family keys even on odd roots.
+// One coarsening of one-cell patches: merge complete equal-size aligned siblings.
+// Integer coordinates use the smallest existing patch extent in each axis;
+// dyadic AMR boxes therefore have exact integer family keys even on odd roots.
+// odd_edges: a patch whose sibling in an axis would lie beyond the domain (the last
+// one of an odd count) keeps its extent in that axis and merges in the others, e.g.
+// the widths 1 1 1 1 1 -> 2 2 1 -> 4 1.
+// frozen: axes (bits) in which every patch keeps its extent.
+std::vector<GravityPatch> MergeSiblings(const std::vector<GravityPatch> &fine,
+                                       const CompositeDomain &domain, bool odd_edges,
+                                       unsigned frozen = 0) {
+  std::vector<GravityPatch> coarse;
   std::array<double,3> unit{};
   unit.fill(std::numeric_limits<double>::max());
   for (const auto &p : fine) for (int d = 0; d < domain.ndim; ++d)
@@ -207,11 +203,16 @@ std::vector<GravityPatch> Coarsen(const std::vector<GravityPatch> &fine,
       // Padding can leave physical patches offset by half their width relative
       // to the extended-domain origin. Such cells remain valid leaves, but are
       // not geometric children of the rounded parent box below.
-      aligned = aligned && index%width == 0;
+      aligned = aligned && ((frozen & (1u<<d)) != 0 || index%width == 0);
       // An axis already covered by one patch remains unchanged. Requiring two
       // siblings in it would strand valid rectangular power-of-two grids.
-      const bool collapsed = std::abs(fine[i].lo[d]-domain.lo[d]) < unit[d]*1.e-6 &&
-                             std::abs(fine[i].hi[d]-domain.hi[d]) < unit[d]*1.e-6;
+      bool collapsed = std::abs(fine[i].lo[d]-domain.lo[d]) < unit[d]*1.e-6 &&
+                       std::abs(fine[i].hi[d]-domain.hi[d]) < unit[d]*1.e-6;
+      collapsed = collapsed || (frozen & (1u<<d)) != 0;
+      if (odd_edges && index%width == 0) {
+        const long long total = std::llround((domain.hi[d]-domain.lo[d])/unit[d]);
+        collapsed = collapsed || index/(2*width)*(2*width)+2*width > total;
+      }
       const long long parent = collapsed ? index : index/(2*width)*(2*width);
       key[d] = parent; key[d+3] = width;
       if (!collapsed) {
@@ -227,7 +228,7 @@ std::vector<GravityPatch> Coarsen(const std::vector<GravityPatch> &fine,
     if (family.mask & (1u<<bits)) family.valid = false;
     family.mask |= 1u<<bits; family.child.push_back(i);
   }
-  coarse.clear(); coarse.reserve(fine.size());
+  coarse.reserve(fine.size());
   for (size_t i = 0; i < fine.size(); ++i) {
     const auto &key = keys[i]; const auto &family = families.at(key);
     unsigned full = 0; size_t children = 0;
@@ -252,10 +253,35 @@ std::vector<GravityPatch> Coarsen(const std::vector<GravityPatch> &fine,
     }
     coarse.push_back(parent);
   }
-  if (coarse.size() == fine.size())
-    throw std::runtime_error("Gravity geometric hierarchy cannot reduce >128 rows: "
-                             "no complete aligned patch sibling family (odd/incomplete root)");
   return coarse;
+}
+
+std::vector<GravityPatch> Coarsen(const std::vector<GravityPatch> &fine,
+                                 const CompositeDomain &domain) {
+  auto coarse = fine;
+  bool cell_step = false;
+  for (auto &p : coarse) for (int d = 0; d < domain.ndim; ++d) if (p.cells[d] > 1) {
+    if (p.cells[d]%2 != 0)
+      throw std::runtime_error("Gravity geometric coarsening requires even active patch "
+                               "cell counts until one; odd large grid cannot coarsen");
+    p.cells[d] /= 2; cell_step = true;
+  }
+  if (cell_step) return coarse;
+
+  // At one cell per patch, merge the patches.  The odd edges at every level for isolated-z
+  // meshes with root counts in x or y that are not powers of two (fewer levels and iterations);
+  // else only when no family is complete: the hierarchies that need no such step stay as they are.
+  auto power_two = [](int n) {return (n & (n-1)) == 0;};
+  const bool odd_roots = domain.isolated_z &&
+      !(power_two(domain.root_counts[0]) && power_two(domain.root_counts[1]));
+  coarse = MergeSiblings(fine,domain,odd_roots);
+  // Then in some axes only: a sibling of another shape in one axis (exterior tiles above a
+  // tall physical block) must not block the others.  z is kept first, single axes come last.
+  for (unsigned frozen : {0u,4u,2u,1u,6u,5u,3u}) {
+    if (coarse.size() != fine.size()) break;
+    if (frozen < (1u<<domain.ndim)-1u) coarse = MergeSiblings(fine,domain,true,frozen);
+  }
+  return coarse;   // unchanged: no aligned siblings are left
 }
 
 void ProlongationRow(const MeshGeometry &fine, const MeshGeometry &coarse,
@@ -502,8 +528,15 @@ GeometricSystem BuildGeometricHierarchy(std::vector<GravityPatch> patches,
   while (geometry.back()->GlobalRows() > 128) {
     if (geometry.size() > 64) throw std::runtime_error("Gravity geometric hierarchy exceeded 64 levels");
     auto coarse_patches = Coarsen(geometry.back()->Patches(),domain);
-    if (Count(coarse_patches) >= geometry.back()->GlobalRows())
-      throw std::runtime_error("Gravity geometric coarsening did not reduce global rows");
+    if (Count(coarse_patches) >= geometry.back()->GlobalRows()) {
+      // Patches at odd edges can stay apart (31 patches in a line end as 16 8 4 2 1): the
+      // direct solve takes them up to its limit.
+      if (geometry.back()->GlobalRows() <= kMaxTerminalRows) break;
+      throw std::runtime_error("Gravity geometric hierarchy cannot reduce " +
+          std::to_string(geometry.back()->GlobalRows()) + " rows to the " +
+          std::to_string(kMaxTerminalRows) + " of the direct solve: no aligned patch siblings; "
+          "use root block counts with a larger common power of two");
+    }
     CompositeDomain level_domain = domain;
     if (coarse_quantum > 0 && domain.shear_phase_updates) {
       level_domain.shear_offset = CoarsePhase(domain.shear_offset,

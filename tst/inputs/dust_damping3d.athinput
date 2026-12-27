@@ -1,0 +1,82 @@
+# AthenaK input file for the N-species gas-dust drag damping test
+# (Krapp et al. 2024, Sec. 3.1). Uniform gas at rest + dust particles with mixed
+# stopping times and per-species initial velocities. The mean velocities must follow
+# the damping ODE system, and total momentum must be conserved to round-off.
+# Errors are written to <basename>-errs.dat at the end of the run.
+# 3-D, refinable clouds.
+
+<job>
+basename  = dust_damping3d    # problem ID: basename of output filenames
+
+<output1>
+file_type  = hst          # History output
+dt         = 0.05         # time increment between outputs
+
+<mesh>
+nghost    = 4         # Number of ghost cells
+nx1       = 16        # Number of zones in X1-direction
+x1min     = -0.5      # minimum value of X1
+x1max     = 0.5       # maximum value of X1
+ix1_bc    = periodic  # inner-X1 boundary flag
+ox1_bc    = periodic  # outer-X1 boundary flag
+
+nx2       = 8         # Number of zones in X2-direction
+x2min     = -0.5      # minimum value of X2
+x2max     = 0.5       # maximum value of X2
+ix2_bc    = periodic  # inner-X2 boundary flag
+ox2_bc    = periodic  # outer-X2 boundary flag
+
+nx3       = 8         # Number of zones in X3-direction
+x3min     = -0.5      # minimum value of X3
+x3max     = 0.5       # maximum value of X3
+ix3_bc    = periodic  # inner-X3 boundary flag
+ox3_bc    = periodic  # outer-X3 boundary flag
+
+<meshblock>
+nx1       = 8         # Number of cells in each MeshBlock, X1-dir
+nx2       = 8         # Number of cells in each MeshBlock, X2-dir
+nx3       = 8         # Number of cells in each MeshBlock, X3-dir
+
+<time>
+evolution  = dynamic  # dynamic/kinematic/static
+integrator = imex2+   # time integration algorithm (required for dust)
+cfl_number = 0.2      # The Courant, Friedrichs, & Lewy (CFL) Number
+nlim       = -1       # cycle limit
+tlim       = 0.1      # time limit
+ndiag      = 100      # cycles between diagnostic output
+
+<hydro>
+eos         = isothermal  # EOS type
+iso_sound_speed = 1.0     # isothermal sound speed
+reconstruct = wenoz       # spatial reconstruction method
+rsolver     = hlle        # Riemann-solver to be used
+
+<particles>
+particle_type = dust      # dust particles
+pusher        = imex_dust # pushed by the DustGasDrag module inside the IMEX stages
+
+<dust>
+nspecies      = 3         # number of dust species
+tau_s_1       = 0.1       # stopping time of species 1
+tau_s_2       = 0.03      # stopping time of species 2
+tau_s_3       = 1.0       # stopping time of species 3
+epsilon_1     = 0.2  # dust-to-gas ratio of species N
+epsilon_2     = 0.5
+epsilon_3     = 0.3
+ppc_1         = 1         # particles per cell of each species (3 species: 3 per cell)
+ppc_2         = 1
+ppc_3         = 1
+coupling      = imex      # implicit drag
+amr_pic       = refinable_cloud
+cloud_merge   = false
+cloud_resample = false
+back_reaction = true      # dust drags gas (PMBR)
+deposit       = tsc       # particle-mesh deposit scheme
+stopping_time_mode = species_fixed # species_fixed, particle_static, or dynamic
+dt_cfl        = 0.5       # particle transport CFL number
+
+<problem>
+pgen_name = dust_damping  # problem generator name
+rho0      = 1.0           # uniform gas density
+v0        = 0.01          # initial dust velocity amplitude (v0*(s+1)/nspecies)
+lattice   = true          # particles at cell centers (exact ODE reference)

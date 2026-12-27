@@ -1,5 +1,11 @@
-// Independent manufactured checks of the shared physical operator. Build the
-// explicit gravity_geometry_check target and run it outside the source tree.
+//========================================================================================
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+//! \file sg_geometry.cpp
+//! \brief Unit test (<problem>/pgen_name = sg_geometry): the discrete Poisson
+//! operator and the accelerations of the self-gravity against manufactured potentials, on
+//! refined, periodic, sheared and isolated meshes, and their shear-phase updates.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,9 +15,18 @@
 #include <tuple>
 #include <vector>
 
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "gravity/mesh_geometry.hpp"
 #include "gravity/vacuum_mesh.hpp"
 
+#if SINGLE_PRECISION_ENABLED
+void ProblemGenerator::SGGeometryUnit(ParameterInput *pin, const bool restart) {
+  UnitTestNeedsDouble("sg_geometry");
+}
+#else
 namespace {
 using namespace gravity;
 using Vec = std::array<Real,3>;
@@ -197,8 +212,8 @@ void Phases(int nd, bool mixed, bool isolated, bool neumann, int n = 8, bool c1 
   if (c1) d.c1_z_interfaces = {.25,.75};
   PhaseFixture(Patches(n,nd,mixed),d,neumann);
 }
-void E3Multilevel(const Vec &length) {
-  // Leaf boxes of case E3: all root blocks refined once, then the
+void MixedLevelBox(const Vec &length) {
+  // Leaf boxes with two levels: all root blocks refined once, then the
   // x1max band and the two middle z bands refined again (28+32 blocks).
   // Cell counts are reduced by four to keep this a small geometry-only check.
   std::vector<GravityPatch> patches;
@@ -215,7 +230,7 @@ void E3Multilevel(const Vec &length) {
   }
   auto d = Domain(4,3,false); d.hi = length;
   PhaseFixture(patches,d,false);
-  std::cout << "E3 multilevel aspect " << length[0] << ',' << length[1] << ',' << length[2] << '\n';
+  std::cout << "two-level box aspect " << length[0] << ',' << length[1] << ',' << length[2] << '\n';
 }
 void PiecewiseVacuum() {
   auto d = Domain(16,3,true);
@@ -368,22 +383,26 @@ void Reference(bool isolated) {
 }
 }  // namespace
 
-int main() {
-  Require(sizeof(Real) == sizeof(double),"gravity geometry checks require double precision");
-  Polynomials(2,false); Polynomials(3,false); Polynomials(3,true); Polynomials(3,true,true);
-  const double coarse = CubicForce(16), fine = CubicForce(32);
-  std::cout << "cubic interface force errors " << coarse << " -> " << fine << '\n';
-  Require(coarse/fine > 3.8,"interface force lost second-order convergence");
-  for (int nd : {2,3}) for (bool mixed : {false,true}) Phases(nd,mixed,false,false);
-  Phases(3,true,true,false); Phases(3,true,true,true);
-  Phases(3,true,true,true,8,true);
-  Phases(2,false,false,false,2); Phases(3,false,false,false,2);
-  Phases(2,false,false,false,1); Phases(3,false,false,false,1);
-  Reference(false); Reference(true);
-  PiecewiseVacuum(); CoarseC1Fallback();
-  VirtualImages();
-  OrdinaryPeriodicTranslation();
-  PhaseContinuity(false,false); PhaseContinuity(true,false); PhaseContinuity(true,true);
-  E3Multilevel({1.,1.,1.}); E3Multilevel({.2,.2,.4});
-  std::cout << "gravity geometry checks passed\n";
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::SGGeometryUnit()
+
+void ProblemGenerator::SGGeometryUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("sg_geometry", [] {
+    Polynomials(2,false); Polynomials(3,false); Polynomials(3,true); Polynomials(3,true,true);
+    const double coarse = CubicForce(16), fine = CubicForce(32);
+    std::cout << "cubic interface force errors " << coarse << " -> " << fine << '\n';
+    Require(coarse/fine > 3.8,"interface force lost second-order convergence");
+    for (int nd : {2,3}) for (bool mixed : {false,true}) Phases(nd,mixed,false,false);
+    Phases(3,true,true,false); Phases(3,true,true,true);
+    Phases(3,true,true,true,8,true);
+    Phases(2,false,false,false,2); Phases(3,false,false,false,2);
+    Phases(2,false,false,false,1); Phases(3,false,false,false,1);
+    Reference(false); Reference(true);
+    PiecewiseVacuum(); CoarseC1Fallback();
+    VirtualImages();
+    OrdinaryPeriodicTranslation();
+    PhaseContinuity(false,false); PhaseContinuity(true,false); PhaseContinuity(true,true);
+    MixedLevelBox({1.,1.,1.}); MixedLevelBox({.2,.2,.4});
+  });
 }
+#endif  // SINGLE_PRECISION_ENABLED

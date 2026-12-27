@@ -180,6 +180,7 @@ class MeshBoundaryValues {
   std::vector<RankPackedVarMessage> send_var_msgs_, recv_var_msgs_;
   std::vector<MPI_Request> send_var_reqs_, recv_var_reqs_;
   DvceArray1D<Real> rank_sendbuf_vars_, rank_recvbuf_vars_;
+  bool reuse_mpi_buffers_;   // keep these two while they are large enough (mpi_buffer.hpp)
   // Scratch host buffers holding the (lid,dn,data_size) triples per entry, used
   // only for the one-shot header exchange in BuildRankPackedVarMetadata that
   // teaches each receiver its peers' pack order.

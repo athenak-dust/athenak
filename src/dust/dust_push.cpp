@@ -122,6 +122,7 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
     int scheme = static_cast<int>(deposit);
     bool composite_smr = UsesRefinableClouds();
     const bool comp = compensated_push;
+    const int reach = br ? 1 : indcs.ng - 1;   // (PMCheckHalo; the loops below read all of wx)
 
     if (br) Kokkos::deep_copy(DevExeSpace(), dmom, 0.0);
     auto &ustar_ = ustar;
@@ -150,6 +151,7 @@ TaskStatus DustGasDrag::ExplicitPush(Driver *pdrive, int stage) {
       // runs at the end of the last stage, after this gather and the impulse deposit): the gas met
       // at the lab midpoint (xh, yh) sits at yh + q Omega xh dt/2 in the stored field
       Real yg = yh + ((is_sbox && three_d) ? qshear_*omega0_*xh*0.5*dt : 0.0);
+      PMCheckHalo(p, pi(PGID,p), xh, yh, yg, zh, mbsize.d_view(m), nx1, nx2, nx3, three_d, reach);
 
       int ip, jp, kp;
       Real wx[3], wy[3], wz[3];

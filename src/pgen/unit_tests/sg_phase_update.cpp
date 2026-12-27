@@ -1,17 +1,20 @@
-// Regression for the shear-phase operator updates.  Build the target
-// gravity_phase_update_check explicitly; run outside the source tree, optionally under MPI.
-// No files are written.
+//========================================================================================
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+//! \file sg_phase_update.cpp
+//! \brief Unit test (<problem>/pgen_name = sg_phase_update): the shear-phase updates of
+//! the self-gravity operators.
 //  1. consecutive fine updates through the public entries (each one queues pinned-stage uploads):
 //     after many alternating phases, the fine operator and the V-cycle equal those of a solver
 //     updated once to the last phase (bitwise)
 //  2. a batch whose coarse matrix, or whose extra (force) operator, is invalid throws on every
 //     rank and leaves every operator as it was (bitwise); the solver is then updated validly and
 //     equals a fresh solver given the same updates (bitwise)
-//  3. <gravity>/test_project_fuse / the Allreduce probe: this program sets the switch from
-//     PROJECT_FUSE=0|1|probe_test in its environment (as SelfGravity would from the input); with
-//     EXPECT_FUSION=0|1 the solver's ProjectionFusion() must match (run once with PROJECT_FUSE=0,
-//     once with 1, once with probe_test, which must refuse); the V-cycle
-//     result is printed as a checksum so that runs with and without fusion can be compared
+//  3. <gravity>/test_project_fuse / the Allreduce probe: <problem>/project_fuse = 0, 1 or
+//     probe_test sets the switch; with <problem>/expect_fusion = 0 or 1 the solver's
+//     ProjectionFusion() must match (probe_test must refuse); the V-cycle result is printed as a
+//     checksum so that runs with and without fusion can be compared
 //  4. the completion of the queued uploads: every public update that
 //     returns normally ends with the fence "gravity_phase_uploads", which may throw (Kokkos throws
 //     on a failed CUDA/HIP synchronization); an update that throws ends with the non-throwing
@@ -32,11 +35,20 @@
 #include <string>
 #include <vector>
 
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "gravity/geometric_mg.hpp"
 #include "gravity/sg_test_keys.hpp"
 #include "gravity/vacuum_mesh.hpp"
 #include <Kokkos_Profiling_ScopedRegion.hpp>   // (Kokkos::Tools::Experimental fence callbacks)
 
+#if SINGLE_PRECISION_ENABLED
+void ProblemGenerator::SGPhaseUpdateUnit(ParameterInput *pin, const bool restart) {
+  UnitTestNeedsDouble("sg_phase_update");
+}
+#else
 namespace {
 using namespace gravity;
 using Vector = DvceArray1D<Real>;
@@ -209,13 +221,12 @@ void FailedBatch(Setup &s, int rank) {
   if (rank == 0) std::cout << "failed batch and reuse PASS\n";
 }
 
-void Fusion(Setup &s, int rank) {
-  const char *e = std::getenv("EXPECT_FUSION");
+void Fusion(Setup &s, int rank, int expect) {
   Solver solver(s);
   auto u = MakeUpdates(s,Real(-.3),rank);
   solver.Batch(u);
   const bool fused = solver.mg->ProjectionFusion();
-  if (e != nullptr) Check(fused == (e[0] == '1'),"ProjectionFusion() is not as expected");
+  if (expect >= 0) Check(fused == (expect == 1),"ProjectionFusion() is not as expected");
   const auto h = Hash(solver.State());
   if (rank == 0) std::cout << "projection fusion " << (fused ? "on" : "off")
                            << " state hash " << std::hex << h << std::dec << "\n";
@@ -234,13 +245,27 @@ struct FenceProbe {
     if (arm && (n || u)) throw Error(std::string("simulated device error at fence ")+name);
   }
   static void Reset() { normal = unwind = 0; }
+  // the callbacks of a profiling tool, if there is one, are set aside and restored
+  Kokkos::Tools::Experimental::EventSet saved = Kokkos::Tools::Experimental::get_callbacks();
+  FenceProbe() {
+    Kokkos::Tools::Experimental::set_callbacks(Kokkos::Tools::Experimental::EventSet{});
+    Kokkos::Tools::Experimental::set_begin_fence_callback(&FenceProbe::Begin);
+  }
+  ~FenceProbe() { arm = false; Kokkos::Tools::Experimental::set_callbacks(saved); }
+  FenceProbe(const FenceProbe &) = delete;
+  FenceProbe &operator=(const FenceProbe &) = delete;
+  // a throwing callback skips the real fence: wait here, before the upload buffers are reused
+  static void Synchronize() {
+    const bool armed = arm;
+    arm = false; Kokkos::fence("unit test: after a simulated fence error"); arm = armed;
+  }
 };
 void CompletionFence(Setup &s, int rank) {
   const bool fences = true;   // (every public update completes with a fence)
   Solver solver(s);
   auto u0 = MakeUpdates(s,Real(0),rank), u1 = MakeUpdates(s,Real(-.3),rank);
   solver.Batch(u0);
-  Kokkos::Tools::Experimental::set_begin_fence_callback(&FenceProbe::Begin);
+  const FenceProbe probe;
   // (a) a normal return: one completion fence per public entry, no unwinding fence
   struct Entry { const char *what; std::function<void()> call; };
   const std::vector<Entry> entries{
@@ -264,6 +289,7 @@ void CompletionFence(Setup &s, int rank) {
   for (const auto &e : entries) {
     bool reported = false;
     try { e.call(); } catch (const FenceProbe::Error &) { reported = true; }
+    FenceProbe::Synchronize();
     Check(Min(reported == fences ? 1 : 0) == 1,
           std::string(e.what)+": a failed completion fence was not reported");
   }
@@ -286,7 +312,7 @@ void CompletionFence(Setup &s, int rank) {
     own = 1;
   }
   FenceProbe::arm = false;
-  Kokkos::Tools::Experimental::set_begin_fence_callback(nullptr);
+  FenceProbe::Synchronize();
   Check(Min(own) == 1,"an invalid batch did not report its own error on every rank");
   Check(Min(fences ? (FenceProbe::unwind >= 1 && FenceProbe::normal == 0 ? 1 : 0)
                    : (FenceProbe::unwind == 0 && FenceProbe::normal == 0 ? 1 : 0)) == 1,
@@ -295,39 +321,26 @@ void CompletionFence(Setup &s, int rank) {
 }
 }  // namespace
 
-int main(int argc, char **argv) {
-#if MPI_PARALLEL_ENABLED
-  int provided;
-  MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
-  Check(provided >= MPI_THREAD_FUNNELED,"MPI thread support unavailable");
-#endif
-  Kokkos::initialize(argc,argv);
-  int rank = 0, ranks = 1, status = 0;
-#if MPI_PARALLEL_ENABLED
-  MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
-#endif
-  if (const char *f = std::getenv("PROJECT_FUSE"); f != nullptr) {
-    // (<gravity>/test_project_fuse; the same on every rank, as from the input)
-    const std::string v = f;
-    gravity::SgTest().project_fuse = (v == "1" || v == "true" || v == "probe_test");
-    gravity::SgTest().project_fuse_probe_test = (v == "probe_test");
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::SGPhaseUpdateUnit()
+
+void ProblemGenerator::SGPhaseUpdateUnit(ParameterInput *pin, const bool restart) {
+  // (<gravity>/test_project_fuse; there is no <gravity> block in this run)
+  const std::string fuse = pin->GetOrAddString("problem","project_fuse","default");
+  const int expect = pin->GetOrAddInteger("problem","expect_fusion",-1);
+  const auto keys = gravity::SgTest();
+  if (fuse != "default") {
+    gravity::SgTest().project_fuse = (fuse != "0");
+    gravity::SgTest().project_fuse_probe_test = (fuse == "probe_test");
   }
-  try {
-    auto setup = MakeSetup(rank,ranks);
+  RunUnitTest("sg_phase_update", [&] {
+    const int rank = global_variable::my_rank;
+    auto setup = MakeSetup(rank,global_variable::nranks);
     ConsecutiveUpdates(*setup,rank);
     FailedBatch(*setup,rank);
-    Fusion(*setup,rank);
+    Fusion(*setup,rank,expect);
     CompletionFence(*setup,rank);
-    if (rank == 0) std::cout << "gravity phase-update checks PASS\n";
-  } catch (const std::exception &error) {
-    std::cerr << "rank " << rank << ": " << error.what() << '\n'; status = 1;
-#if MPI_PARALLEL_ENABLED
-    MPI_Abort(MPI_COMM_WORLD,status);
-#endif
-  }
-  Kokkos::finalize();
-#if MPI_PARALLEL_ENABLED
-  MPI_Finalize();
-#endif
-  return status;
+  });
+  gravity::SgTest() = keys;
 }
+#endif  // SINGLE_PRECISION_ENABLED

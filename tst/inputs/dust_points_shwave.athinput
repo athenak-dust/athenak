@@ -1,0 +1,83 @@
+# Shearing wave of gas and point particles coupled by implicit drag (Youdin & Johansen 2007) in a
+# 3-D box that reaches 3 scale heights from the center: within a stage the shear moves the
+# particles by a good part of a cell.
+# Used by tst/test_suite/dust/.
+
+<job>
+basename = dust_points_shwave
+
+<output1>
+file_type = hst
+dt = 0.005
+data_format = %.16e
+
+<output2>
+file_type = phst
+dt = 0.005
+
+<mesh>
+nghost = 4
+nx1 = 32
+x1min = -3.0
+x1max = 3.0
+ix1_bc = shear_periodic
+ox1_bc = shear_periodic
+
+nx2 = 32
+x2min = -0.75
+x2max = 0.75
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 16
+x3min = -0.375
+x3max = 0.375
+ix3_bc = periodic
+ox3_bc = periodic
+
+<meshblock>
+nx1 = 16
+nx2 = 32
+nx3 = 16
+
+<time>
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim = -1
+tlim = 0.05
+ndiag = 1
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver = hllc
+
+<shearing_box>
+qshear = 1.5
+omega0 = 1.0
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+nspecies = 1
+tau_s_1 = 0.05
+epsilon_1 = 2.0
+ppc_1 = 1
+back_reaction = true
+deposit = tsc
+dt_cfl = 0.5
+coupling = imex
+drag_solver = dc1
+
+<problem>
+pgen_name = dust_gas_shwave
+rho0 = 1.0
+ysw_uy = 0.1
+ysw_vx = 0.1
+ysw_dt0 = 0                     # > 0: a first time step
+cloud_root_random = true        # particles drawn over the whole box
+root_placement = lattice

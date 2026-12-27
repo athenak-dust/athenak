@@ -111,6 +111,13 @@ class ProblemGenerator {
   void EOSCompose(ParameterInput *pin, const bool restart);
   void GaussLegendre(ParameterInput *pin, const bool restart);
   void ProlongAmpUnit(ParameterInput *pin, const bool restart);
+  void DustRefineTagsUnit(ParameterInput *pin, const bool restart);
+  void ParticleCountsUnit(ParameterInput *pin, const bool restart);
+  void SGCoarseGridUnit(ParameterInput *pin, const bool restart);
+  void SGGeometryUnit(ParameterInput *pin, const bool restart);
+  void SGPhaseUpdateUnit(ParameterInput *pin, const bool restart);
+  void SGSlabWindowUnit(ParameterInput *pin, const bool restart);
+  void SGSolverScalingUnit(ParameterInput *pin, const bool restart);
 
   // Generic error output function (using difference u0-u1)
   void OutputErrors(ParameterInput *pin, Mesh *pm);

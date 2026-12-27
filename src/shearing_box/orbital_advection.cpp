@@ -16,6 +16,7 @@
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "coordinates/cell_locations.hpp"
+#include "bvals/mpi_buffer.hpp"
 #include "shearing_box.hpp"
 #include "orbital_advection.hpp"
 #include "hydro/hydro.hpp"
@@ -45,6 +46,13 @@ OrbitalAdvection::OrbitalAdvection(MeshBlockPack *ppack, ParameterInput *pin) :
   any_mixed = false;
   nvar_oa = 0;
   nrow = ppack->pmesh->mb_indcs.ng + maxjshift;
+  reuse_mpi_buffers = ReuseMPIBuffers(pin, ppack->pmesh);
+  for (int n=0; n<2; ++n) {
+    msend[n] = DvceArray3D<Real>("oa_mixed_send", 1, 1, 1);
+    mrecv[n] = DvceArray3D<Real>("oa_mixed_recv", 1, 1, 1);
+    fsend[n] = DvceArray3D<Real>("oa_mixed_flux_send", 1, 1, 1);
+    frecv[n] = DvceArray3D<Real>("oa_mixed_flux_recv", 1, 1, 1);
+  }
 #if MPI_PARALLEL_ENABLED
   nreq_mixed = 0;
   for (int n=0; n<2; ++n) {
@@ -152,11 +160,24 @@ void OrbitalAdvection::BuildMixedLists() {
   const int sfc = any_mixed ? nv*(nk/2)*nrow*(ni/2) : 1;
   const int sff = any_mixed ? nv*(nk/2)*(ni/2) : 1;
   const int nmbm = any_mixed ? nmb : 1;
+  // A message is one row (m, subface): more MeshBlocks than needed do no harm, and without a
+  // mixed face on this rank the buffers are not used
+  auto fit = [&](DvceArray3D<Real> &buf, const int nsub, const int len) {
+    if (reuse_mpi_buffers) {
+      if (!any_mixed || (buf.extent_int(0) >= nmbm && buf.extent_int(1) == nsub &&
+                         buf.extent_int(2) == len)) return;
+      const int most = std::max(nmbm, pm->nmb_maxperrank);
+      const int ncap = std::min(most, static_cast<int>(MPIBufferCapacity(nmbm, true)));
+      Kokkos::realloc(buf, ncap, nsub, len);
+    } else {
+      Kokkos::realloc(buf, nmbm, nsub, len);
+    }
+  };
   for (int n=0; n<2; ++n) {
-    Kokkos::realloc(msend[n], nmbm, 4, scf);
-    Kokkos::realloc(mrecv[n], nmbm, 4, sfc);
-    Kokkos::realloc(fsend[n], nmbm, 1, sff);
-    Kokkos::realloc(frecv[n], nmbm, 4, sff);
+    fit(msend[n], 4, scf);
+    fit(mrecv[n], 4, sfc);
+    fit(fsend[n], 1, sff);
+    fit(frecv[n], 4, sff);
   }
   Kokkos::realloc(fown, nmbm, nv, 2, any_mixed ? nk : 1, any_mixed ? ni : 1);
 #if MPI_PARALLEL_ENABLED

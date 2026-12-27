@@ -1,13 +1,28 @@
-// Finite extreme RHS/guess scales, true residual acceptance, zero RHS and
-// collective invalid-input rejection, including MPI ranks owning no rows.
+//========================================================================================
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+//! \file sg_solver_scaling.cpp
+//! \brief Unit test (<problem>/pgen_name = sg_solver_scaling): the iterative solve of the
+//! self-gravity multigrid with extreme right-hand sides and first guesses, a zero
+//! right-hand side and invalid input, also with ranks that own no rows.
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "gravity/sparse_mg.hpp"
 
+#if SINGLE_PRECISION_ENABLED
+void ProblemGenerator::SGSolverScalingUnit(ParameterInput *pin, const bool restart) {
+  UnitTestNeedsDouble("sg_solver_scaling");
+}
+#else
 namespace {
 using namespace gravity;
 Real Max(Real x) {
@@ -121,25 +136,11 @@ void Run(int rank) {
       << " nonfinite_and_scale_range_rejection=PASS\n";
 }
 }  // namespace
-int main(int argc, char **argv) {
-#if MPI_PARALLEL_ENABLED
-  int provided; MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
-#endif
-  Kokkos::initialize(argc,argv);
-  int rank = 0, status = 0;
-#if MPI_PARALLEL_ENABLED
-  MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-#endif
-  try { std::cout << std::setprecision(17); Run(rank); }
-  catch (const std::exception &e) {
-    std::cerr << e.what() << '\n'; status = 1;
-#if MPI_PARALLEL_ENABLED
-    MPI_Abort(MPI_COMM_WORLD,status);
-#endif
-  }
-  Kokkos::finalize();
-#if MPI_PARALLEL_ENABLED
-  MPI_Finalize();
-#endif
-  return status;
+
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::SGSolverScalingUnit()
+
+void ProblemGenerator::SGSolverScalingUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("sg_solver_scaling", [] { Run(global_variable::my_rank); });
 }
+#endif  // SINGLE_PRECISION_ENABLED

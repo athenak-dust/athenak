@@ -1,14 +1,28 @@
-// Direct isolated reference: physical-window continuity, remapping and the
-// unsheared finite sum. Run gravity_slab_window_check outside the source tree.
+//========================================================================================
+// AthenaK astrophysical fluid dynamics & numerical relativity code
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+//! \file sg_slab_window.cpp
+//! \brief Unit test (<problem>/pgen_name = sg_slab_window): the direct isolated-z
+//! boundary of the self-gravity (hidden <gravity>/test_sg_reference): continuity in the shear
+//! phase, remapping and the unsheared finite sum.
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
-#include "globals.hpp"
+#include "parameter_input.hpp"
+#include "mesh/mesh.hpp"
+#include "pgen/pgen.hpp"
+#include "pgen/unit_tests/unit_test.hpp"
 #include "gravity/slab_boundary.hpp"
 
+#if SINGLE_PRECISION_ENABLED
+void ProblemGenerator::SGSlabWindowUnit(ParameterInput *pin, const bool restart) {
+  UnitTestNeedsDouble("sg_slab_window");
+}
+#else
 namespace {
 using namespace gravity;
 constexpr int nxcell = 16, nzcell = 4;
@@ -137,28 +151,13 @@ void Run(int rank, int ranks) {
       << errors[0] << ',' << errors[1] << ',' << errors[2] << '\n';
 }
 }  // namespace
-int main(int argc, char **argv) {
-#if MPI_PARALLEL_ENABLED
-  int provided; MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
-  MPI_Comm_rank(MPI_COMM_WORLD,&global_variable::my_rank);
-  MPI_Comm_size(MPI_COMM_WORLD,&global_variable::nranks);
-#else
-  global_variable::my_rank = 0; global_variable::nranks = 1;
-#endif
-  Kokkos::initialize(argc,argv);
-  int status = 0;
-  try {
-    std::cout << std::setprecision(17);
+
+//----------------------------------------------------------------------------------------
+//! \fn void ProblemGenerator::SGSlabWindowUnit()
+
+void ProblemGenerator::SGSlabWindowUnit(ParameterInput *pin, const bool restart) {
+  RunUnitTest("sg_slab_window", [] {
     Run(global_variable::my_rank,global_variable::nranks);
-  } catch (const std::exception &e) {
-    std::cerr << e.what() << '\n'; status = 1;
-#if MPI_PARALLEL_ENABLED
-    MPI_Abort(MPI_COMM_WORLD,status);
-#endif
-  }
-  Kokkos::finalize();
-#if MPI_PARALLEL_ENABLED
-  MPI_Finalize();
-#endif
-  return status;
+  });
 }
+#endif  // SINGLE_PRECISION_ENABLED

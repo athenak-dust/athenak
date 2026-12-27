@@ -1,0 +1,108 @@
+# Three dust species as point particles (instant_switch) in a damped 2-D sound wave without
+# rotation, implicit drag, scheduled refinement of the center to level 2 and back.
+# Used by tst/test_suite/dust/.
+
+<job>
+basename = dust_points2d_amr
+
+<output1>
+file_type = hst
+dt = 0.005
+data_format = %.16e
+
+<output2>
+file_type = phst
+dt = 0.005
+
+<mesh>
+nghost = 4
+nx1 = 32
+x1min = -0.5
+x1max = 0.5
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2 = 32
+x2min = -0.5
+x2max = 0.5
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+ix3_bc = periodic
+ox3_bc = periodic
+
+<meshblock>
+nx1 = 8
+nx2 = 8
+nx3 = 1
+
+<mesh_refinement>
+refinement = adaptive
+num_levels = 3
+ncycle_check = 2
+refinement_interval = 2
+max_nmb_per_rank = 512
+
+<amr_criterion0>
+method = user                   # the refinement schedule amr_sched* below
+
+<time>
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim = -1
+tlim = 0.1
+ndiag = 1
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver = hlle
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+nspecies = 3
+tau_s_1 = 1e-4
+tau_s_2 = 1e-2
+tau_s_3 = 1.0
+epsilon_1 = 4.0
+epsilon_2 = 1.0
+epsilon_3 = 0.5
+ppc_1 = 2
+ppc_2 = 2
+ppc_3 = 2
+back_reaction = true
+deposit = tsc
+dt_cfl = 0.5
+coupling = imex
+drag_solver = dc1
+amr_pic = instant_switch
+amr_sched_n = 2
+amr_sched1_t0 = 0.0
+amr_sched1_t1 = 0.07
+amr_sched1_x1min = -0.2
+amr_sched1_x1max = 0.2
+amr_sched1_x2min = -0.2
+amr_sched1_x2max = 0.2
+amr_sched1_level = 1
+amr_sched2_t0 = 0.02
+amr_sched2_t1 = 0.045
+amr_sched2_x1min = -0.1
+amr_sched2_x1max = 0.1
+amr_sched2_x2min = -0.1
+amr_sched2_x2max = 0.1
+amr_sched2_level = 2
+
+<problem>
+pgen_name = dusty_wave_amr
+rho0 = 1.0
+amp = 0.01
+cloud_root_random = true        # particles drawn over the whole box
+root_placement = random

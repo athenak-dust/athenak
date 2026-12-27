@@ -1,0 +1,147 @@
+# Stratified dust layer (3-D refinable clouds) in a shearing box with scheduled adaptive
+# refinement: a quarter of the box at one shear-periodic face, then a quarter at the other, are
+# refined to level 1 and coarsened again within about 20 cycles.  Self-gravity of the dust with
+# isolated x3 boundaries; G acts every 0.004/Omega, R once, at 0.005/Omega.
+# Used by tst/test_suite/dust/ and tst/compare_builds.py.
+
+<job>
+basename = dust_shear_amr
+
+<output1>
+file_type = hst
+dt = 0.0005
+data_format = %.17e
+
+<output2>
+file_type = phst
+dt = 0.0005
+
+<output3>
+file_type = bin
+variable = hydro_w
+dt = 0.004
+
+<output4>
+file_type = rst
+dt = 0.004
+
+<mesh>
+nghost = 4
+nx1 = 32
+x1min = -0.05
+x1max = 0.05
+ix1_bc = shear_periodic
+ox1_bc = shear_periodic
+
+nx2 = 32
+x2min = -0.05
+x2max = 0.05
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 32
+x3min = -0.05
+x3max = 0.05
+ix3_bc = user
+ox3_bc = user
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+nx3 = 16
+
+<mesh_refinement>
+refinement = adaptive
+num_levels = 2
+ncycle_check = 2
+refinement_interval = 2
+max_nmb_per_rank = 100
+
+<amr_criterion0>
+method = user
+
+<time>
+evolution = dynamic
+integrator = imex2+
+cfl_number = 0.225
+nlim = -1
+tlim = 0.009
+ndiag = 1
+
+<hydro>
+eos = isothermal
+iso_sound_speed = 1.0
+reconstruct = wenoz
+rsolver = hllc
+
+<hydro_srcterms>
+const_accel = true
+const_accel_val = 0.1
+const_accel_dir = 1
+
+<gravity>
+enabled = true
+source = dust
+kick = dust
+four_pi_G = 0.05
+solver = multigrid
+vertical_bc = isolated
+rtol = 1e-10
+
+<shearing_box>
+qshear = 1.5
+omega0 = 1.0
+stratified = true
+
+<particles>
+particle_type = dust
+pusher = imex_dust
+
+<dust>
+nspecies = 1
+stokes_1 = 0.1
+Z_1 = 0.2
+ppc_1 = 1
+back_reaction = true
+deposit = tsc
+dt_cfl = 0.5
+coupling = imex
+drag_solver = dc1
+amr_pic = refinable_cloud
+refinable_mode = default
+cloud_merge_dt_omega = 0.004
+cloud_resample_dt_omega = 0.005
+amr_sched_n = 2
+amr_sched1_t0 = 0.0
+amr_sched1_t1 = 0.004
+amr_sched1_x1min = -0.2
+amr_sched1_x1max = -0.01
+amr_sched1_x2min = -1.0
+amr_sched1_x2max = 1.0
+amr_sched1_x3min = 0.0
+amr_sched1_x3max = 0.05
+amr_sched1_level = 1
+amr_sched2_t0 = 0.002
+amr_sched2_t1 = 0.006
+amr_sched2_x1min = 0.0
+amr_sched2_x1max = 0.2
+amr_sched2_x2min = -1.0
+amr_sched2_x2max = 0.0
+amr_sched2_x3min = -0.05
+amr_sched2_x3max = 0.05
+amr_sched2_level = 1
+particle_x3_bc = outflow
+
+<problem>
+pgen_name = dust_si_strat
+user_hist = true
+rho0 = 1.0
+etavk = 0.05
+H_p_1 = 0.01
+stratified_dust_sampling = gaussian
+nsh_vertical = true
+vertical_bc = li2018
+cloud_root_random = true
+root_placement = random
+random_seed = 3
+dust_moments_hist = true
